@@ -1,0 +1,36 @@
+// Verify that Cargo.toml declares the expected minimum supported Rust version.
+
+import { execSync } from "vael:exec";
+import process from "node:process";
+
+const EXPECTED_MSRV = "1.100";
+
+interface MetadataPackage {
+  rust_version?: unknown;
+}
+
+interface CargoMetadata {
+  packages?: MetadataPackage[];
+}
+
+const output = execSync(["cargo", "metadata", "--no-deps", "--format-version", "1"], {
+  stdout: "piped",
+  stderr: "inherit",
+});
+
+if (!output.success) {
+  console.error("::error::cargo metadata failed.");
+  process.exit(output.code || 1);
+}
+
+const metadata = JSON.parse(output.text()) as CargoMetadata;
+const pkg = metadata.packages?.[0];
+const declared = typeof pkg?.rust_version === "string" ? pkg.rust_version : "";
+
+console.log(`rust-version: ${declared || "<unset>"}`);
+if (declared !== EXPECTED_MSRV) {
+  console.error(
+    `::error::Cargo.toml must declare rust-version = "${EXPECTED_MSRV}", found ${declared || "<unset>"}.`,
+  );
+  process.exit(1);
+}
