@@ -44,15 +44,62 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+      - name: Install Unix shells
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y dash zsh fish
+
+      # A checksum mismatch stops the job before any downloaded binary runs.
+      # Update version, URL and digest together from the official release.
+      - name: Install pinned Linux PowerShell and Nushell
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o pwsh.tar.gz https://github.com/PowerShell/PowerShell/releases/download/v7.7.1/powershell-7.7.1-linux-x64.tar.gz
+          echo "a65a8c81e51dbc4d4f492c737b0a0c635444107748bfb470b04819932dde79eb  pwsh.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/pwsh"
+          tar -xzf pwsh.tar.gz -C "$RUNNER_TEMP/pwsh"
+          chmod +x "$RUNNER_TEMP/pwsh/pwsh"
+          echo "$RUNNER_TEMP/pwsh" >> "$GITHUB_PATH"
+          curl -fsSL -o nu.tar.gz https://github.com/nushell/nushell/releases/download/0.117.0/nu-0.117.0-x86_64-unknown-linux-gnu.tar.gz
+          echo "33b907da92b0e80bd10fea9fa0e8a1624cabfebd89ee2568e365da3c492ffc68  nu.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/nu"
+          tar -xzf nu.tar.gz -C "$RUNNER_TEMP/nu" --strip-components=1
+          echo "$RUNNER_TEMP/nu" >> "$GITHUB_PATH"
+
+      - name: Install pinned Windows PowerShell
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:RUNNER_TEMP 'pwsh.zip'
+          $dest = Join-Path $env:RUNNER_TEMP 'pwsh-pinned'
+          Invoke-WebRequest -Uri 'https://github.com/PowerShell/PowerShell/releases/download/v7.7.1/PowerShell-7.7.1-win-x64.zip' -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne '8f4c3878c8da9a5a599c23294fd585ab3c4269a4ec140cf18b7904cdca132a48') { throw 'PowerShell checksum mismatch' }
+          Expand-Archive -Path $archive -DestinationPath $dest -Force
+          $dest | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Check WebAssembly
+        if: runner.os == 'Linux'
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo check --locked --target wasm32-unknown-unknown
 
       - name: Test
-        run: cargo test --all-targets --all-features
+        env:
+          NEOTALES_REQUIRE_SHELLS: ${{ runner.os == 'Linux' && 'sh,bash,dash,zsh,fish,pwsh,nu' || runner.os == 'macOS' && 'sh,bash,zsh' || 'pwsh' }}
+        run: cargo test --locked --all-targets --all-features
+
+      - name: Test documentation
+        run: cargo test --locked --doc --all-features
 
       - name: Documentation
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --all-features --no-deps
+        run: cargo doc --locked --all-features --no-deps
 
   msrv:
     name: msrv
@@ -74,4 +121,4 @@ jobs:
         run: vjs .github/scripts/check-msrv.vts
 
       - name: Test on the minimum supported Rust version
-        run: cargo test --all-targets --all-features
+        run: cargo test --locked --all-targets --all-features

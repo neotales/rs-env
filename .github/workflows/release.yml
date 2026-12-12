@@ -47,21 +47,52 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
       - name: Test
-        run: cargo test --all-targets --all-features
+        run: NEOTALES_REQUIRE_SHELLS=sh,bash cargo test --locked --all-targets --all-features
+
+      - name: Test documentation
+        run: cargo test --doc --locked --all-features
+
+      - name: Check WebAssembly
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo check --locked --target wasm32-unknown-unknown
 
       - name: Package without publishing
-        run: cargo publish --dry-run
+        run: cargo publish --dry-run --locked
+
+  security:
+    name: audit tagged dependencies
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: release-security
+      - name: Install audit tools
+        run: |
+          cargo install cargo-deny --version 0.20.2 --locked
+          cargo install cargo-audit --version 0.22.2 --locked
+      - name: Check advisories
+        run: cargo audit
+      - name: Check dependency policy
+        run: cargo deny --locked check
 
   version:
     name: tag matches the crate version
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: release-version
 
       - uses: ./.github/actions/setup-vjs
 
@@ -72,8 +103,8 @@ jobs:
 
   publish:
     name: publish to crates.io
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [check, version]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [check, version, security]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # No GitHub environment, deliberately. The trusted publisher stored on
@@ -104,4 +135,4 @@ jobs:
       - name: Publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        run: cargo publish
+        run: cargo publish --locked
