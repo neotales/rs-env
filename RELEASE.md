@@ -14,7 +14,7 @@ the tree.
 Bump the version, commit, push, then tag that commit:
 
 ```sh
-cargo publish --dry-run
+cargo publish --dry-run --locked
 git tag v0.3.1
 git push origin dev
 git push origin v0.3.1
@@ -33,17 +33,15 @@ The first version of a new crate is `0.0.0-alpha.0`. Not `0.0.0-alpha.1` and
 not `0.1.0`. The first upload is manual, and a manual upload needs a version
 nothing else has claimed.
 
-The first upload goes through `/home/dev/work/rs/publish.sh <dir>`. That script
-lives beside this folder, in `~/work/rs`, and is deliberately not copied into
-the crate repository: it is how the first version of every crate is uploaded,
-not part of any one crate.
+The first upload uses the shared `publish.sh` script from the parent library
+directory. That script is not part of this crate.
 
 1. Set `version = "0.0.0-alpha.0"` in `Cargo.toml`, commit it, and leave the
    working tree clean. Do not publish from a tree with uncommitted changes.
 2. Run the script with the crate's directory:
 
    ```sh
-   ~/work/rs/publish.sh <dir>
+   ../publish.sh .
    ```
 
    The script reads the token itself and passes it to `cargo` through the
@@ -66,23 +64,19 @@ its publish trigger. Every later version publishes from its `v*` tag.
 If the crate name is taken on crates.io by someone else, stop. A rename is a
 different repository setup, not a flag.
 
-`cargo package` includes every tracked file, so `.github/` and `RELEASE.md`
-ship inside the published crate unless the manifest excludes them. That is
-harmless. Exclude them if package size matters. The README style guide lives
-at `~/work/rs/README.STYLE.md` and is not part of a crate.
+Use `cargo package --list --locked` to see which files ship in the crate.
 
 ## Later releases
 
-1. Bump the version in `Cargo.toml` and commit it. `Cargo.lock` is committed on
-   purpose, so run `cargo build` and commit the updated lockfile with it. The
-   lockfile is what the scheduled audit checks.
+1. Bump the version in `Cargo.toml`, regenerate `Cargo.lock`, and run the
+   [verification checks](AGENTS.md#verification) on the candidate. Commit the
+   manifest and lockfile together.
 2. Push the commit.
 3. Tag it `vX.Y.Z` and push the tag.
-4. The workflow runs the checks, then `cargo publish --dry-run`, then publishes
+4. The workflow runs the checks, then a publish dry run, then publishes
    with a token minted for that run.
 
-A manual run, `workflow_dispatch`, runs the checks and the dry run only. It
-never publishes, whatever branch it is started from.
+Do not dispatch a manual run on a tag. Tags are reserved for releases.
 
 After the manual first upload is done, switch the crate to Trusted Publishing
 Only mode on crates.io. That rejects token publishes everywhere, so a token
