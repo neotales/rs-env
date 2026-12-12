@@ -1,7 +1,7 @@
 [package]
 name = "neotales-env"
-description = "Environment interpolation, PATH composition, reversible shell diffs, and explicit process-environment access"
-version = "0.0.0-alpha.2"
+description = "Environment interpolation, PATH composition, shell diffs, and read-only process access"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -11,13 +11,8 @@ readme = "README.md"
 keywords = ["environment", "dotenv", "path", "shell", "interpolation"]
 categories = ["command-line-interface", "config"]
 
-exclude = ["src/env.rs.bck"]
-
-[dependencies]
-indexmap = { version = "2.12", features = ["serde"] }
-
 [lints.rust]
-unsafe_code = "deny"
+unsafe_code = "forbid"
 missing_docs = "warn"
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"
