@@ -2,24 +2,30 @@
 
 use neotales_env::{EnvDiff, EnvError, Environment, Platform, Shell, process};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Output};
 
 const SHELLS: [(&str, Shell, &[&str]); 7] = [
     ("sh", Shell::Sh, &["-c"]),
     ("bash", Shell::Bash, &["--noprofile", "--norc", "-c"]),
     ("dash", Shell::Sh, &["-c"]),
-    ("zsh", Shell::Zsh, &["-f", "-c"]),
+    ("zsh", Shell::Zsh, &["--no-globalrcs", "-f", "-c"]),
     ("fish", Shell::Fish, &["--no-config", "-c"]),
     (
         "pwsh",
         Shell::PowerShell,
-        &["-NoProfile", "-NonInteractive", "-Command"],
+        &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-OutputFormat",
+            "Text",
+            "-EncodedCommand",
+        ],
     ),
     ("nu", Shell::Nushell, &["--no-config-file", "-c"]),
 ];
 const PROBE: &str = "NEOTALES_INTEROP_CHILD";
-const VALUE: &str = "fragment ’‘‚‛' \" \\\\ $(literal) `literal` \n\r\t\u{1f} end\\";
-const ENTRY: &str = "entry ’‘‚‛' \" \\\\ $(literal) `literal`\n\\";
+const VALUE: &str = "fragment ’‘‚‛' \" \\\\ $(literal) `literal` \n\r|\r\n\t\u{1f} 🦀 end\\";
+const ENTRY: &str = "entry ’‘‚‛' \" \\\\ $(literal) `literal`\n\r\\";
 const KEYS: [&str; 9] = [
     "NEOTALES_VALUE",
     "NEOTALES_EMPTY",
@@ -64,10 +70,13 @@ fn isolated(executable: &PathBuf, flags: &[&str]) -> Command {
         .env("POWERSHELL_TELEMETRY_OPTOUT", "1")
         .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
         .env("LC_ALL", "C.UTF-8");
-    if cfg!(windows)
-        && let Some(root) = std::env::var_os("SystemRoot")
-    {
-        command.env("SystemRoot", root);
+    if cfg!(windows) {
+        // Pwsh initializes a missing PATHEXT to .CPL on Windows. Include .EXE
+        // so it runs the probe directly instead of shell-opening it as a document.
+        command.env("PATHEXT", ".EXE");
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", root);
+        }
     }
     command
 }
@@ -94,6 +103,56 @@ fn hex(value: &str) -> String {
     encoded
 }
 
+fn encoded_powershell(script: &str) -> String {
+    const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let utf16le: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut encoded = String::with_capacity(utf16le.len().div_ceil(3) * 4);
+    for chunk in utf16le.chunks(3) {
+        let mut bytes = [0; 4];
+        bytes[1..=chunk.len()].copy_from_slice(chunk);
+        let bits = u32::from_be_bytes(bytes);
+        for (index, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+            encoded.push(if index <= chunk.len() {
+                char::from(BASE64[((bits >> shift) & 63) as usize])
+            } else {
+                '='
+            });
+        }
+    }
+    encoded
+}
+
+fn diagnostics(output: &Output) -> String {
+    let message = format!(
+        "{}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // A shell can echo the absolute test executable path in a launch error.
+    if let Ok(probe) = std::env::current_exe() {
+        message.replace(probe.to_string_lossy().as_ref(), "$NEOTALES_PROBE_EXE")
+    } else {
+        message
+    }
+}
+
+fn script_output(name: &str, shell: Shell, mut command: Command, script: &str) -> Output {
+    if shell == Shell::PowerShell {
+        // Keep quotes and literal line endings out of Windows command-line parsing.
+        command.arg(encoded_powershell(&format!(
+            "$ErrorActionPreference = 'Stop'\n{script}"
+        )));
+    } else {
+        command.arg(script);
+    }
+    let output = command
+        .output()
+        .unwrap_or_else(|error| panic!("{name} could not start: {error}"));
+    assert!(output.status.success(), "{name}: {}", diagnostics(&output));
+    output
+}
+
 fn assert_exported(
     name: &str,
     shell: Shell,
@@ -102,27 +161,23 @@ fn assert_exported(
     expected: &Environment,
 ) {
     let call = match shell {
-        Shell::PowerShell => "& $env:NEOTALES_PROBE_EXE --exact exported_child --nocapture",
+        Shell::PowerShell => {
+            "& $env:NEOTALES_PROBE_EXE --exact exported_child --nocapture\nexit $LASTEXITCODE"
+        }
         Shell::Nushell => {
             "run-external $env.NEOTALES_PROBE_EXE '--exact' exported_child '--nocapture'"
         }
         _ => "\"$NEOTALES_PROBE_EXE\" --exact exported_child --nocapture",
     };
-    let output = command
-        .arg(format!("{script}\n{call}"))
+    command
         .env(PROBE, "1")
-        .env("NEOTALES_PROBE_EXE", std::env::current_exe().unwrap())
-        .output()
-        .unwrap_or_else(|error| panic!("{name} could not start: {error}"));
-    assert!(
-        output.status.success(),
-        "{name}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8(output.stdout).unwrap();
+        .env("NEOTALES_PROBE_EXE", std::env::current_exe().unwrap());
+    let output = script_output(name, shell, command, &format!("{script}\n{call}"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         stdout.lines().any(|line| line == "NEOTALES_DUMP_COMPLETE"),
-        "{name}: export probe did not complete"
+        "{name}: export probe did not complete: {}",
+        diagnostics(&output)
     );
     for key in KEYS {
         let prefix = format!("NEOTALES_DUMP {key} = ");
@@ -130,7 +185,8 @@ fn assert_exported(
         assert_eq!(
             actual,
             expected.get(key).map(hex).as_deref(),
-            "{name}, {key}"
+            "{name}, {key}: {}",
+            diagnostics(&output)
         );
     }
 }
@@ -238,11 +294,15 @@ fn path_edges(name: &str, shell: Shell, executable: &PathBuf, flags: &[&str]) {
             let mut prelude = "";
             if let Some(initial) = initial {
                 command.env(key, initial);
-                if shell == Shell::PowerShell {
-                    // pwsh adds its own directory before the script starts.
-                    // Restore the fixture to test the path as seen by the script.
+                prelude = match shell {
+                    // The system zshenv runs even with --no-globalrcs and -f.
+                    Shell::Zsh => "export PATH=\"$NEOTALES_FIXTURE_PATH\"\n",
+                    // pwsh can prefix its own directory before the script starts.
+                    Shell::PowerShell => "$env:PATH = $env:NEOTALES_FIXTURE_PATH\n",
+                    _ => "",
+                };
+                if !prelude.is_empty() {
                     command.env("NEOTALES_FIXTURE_PATH", initial);
-                    prelude = "$env:PATH = $env:NEOTALES_FIXTURE_PATH\n";
                 }
             } else if let Some(set) = set {
                 diff.set(key, set).unwrap();
@@ -286,14 +346,18 @@ fn powershell_inherited_empty_path(executable: &PathBuf, flags: &[&str]) {
         command
     };
     // Observe the actual startup value; the executable prefix differs between
-    // standalone installations and .NET global tools.
-    let output = child().arg("$env:PATH").output().unwrap();
-    assert!(output.status.success());
+    // standalone installations and .NET global tools. Write UTF-8 bytes without
+    // the host's output encoding or a trailing line ending.
+    let output = script_output(
+        "pwsh startup PATH",
+        Shell::PowerShell,
+        child(),
+        "$bytes = [Text.Encoding]::UTF8.GetBytes([string]$env:PATH)\n\
+         [Console]::OpenStandardOutput().Write($bytes, 0, $bytes.Length)",
+    );
     let startup = String::from_utf8(output.stdout).unwrap();
     let mut expected_base = Environment::new(platform);
-    expected_base
-        .insert(key, startup.trim_end_matches(['\r', '\n']))
-        .unwrap();
+    expected_base.insert(key, startup).unwrap();
     for prepend in [true, false] {
         let mut diff = EnvDiff::new();
         if prepend {
