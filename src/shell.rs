@@ -1,6 +1,7 @@
 //! Shell-specific rendering for environment diffs.
 
 use crate::{EnvChange, EnvError, Platform, Result};
+use std::collections::HashMap;
 use std::fmt::Write;
 
 /// A shell dialect supported by the script renderer.
@@ -13,11 +14,13 @@ pub enum Shell {
     Bash,
     /// Zsh.
     Zsh,
-    /// Fish.
+    /// Fish. An inherited empty `PATH` and empty fields in a nonempty `PATH`
+    /// are normalized to `.`. See [`crate::EnvDiff::render`] for exact bindings.
     Fish,
     /// PowerShell 7.5 or later. PATH edits use the receiving OS separator.
     PowerShell,
-    /// Nushell. PATH edits use the receiving OS separator.
+    /// Nushell. PATH edits use the receiving OS separator. Environment lookup
+    /// is case-insensitive even on Unix.
     Nushell,
 }
 
@@ -48,14 +51,22 @@ pub(crate) fn render(changes: &[EnvChange], shell: Shell) -> Result<String> {
         Shell::PowerShell | Shell::Nushell => Platform::host().path_separator(),
     };
     let mut capacity = changes.len().saturating_sub(1);
+    let mut nu_keys = HashMap::new();
     for change in changes {
-        let key = change.key().len();
+        let key = change.key();
+        if shell == Shell::Nushell
+            && nu_keys
+                .insert(Platform::Windows.index_key(key), key)
+                .is_some_and(|original| original != key)
+        {
+            return Err(EnvError::NushellKeyCollision);
+        }
+        let key = key.len();
         capacity += match change {
             EnvChange::Set { value, .. } => key + quoted_len(value, shell) + 12,
             EnvChange::Unset { .. } => 2 * key + 77,
             EnvChange::PathPrepend { value, .. } | EnvChange::PathAppend { value, .. } => {
-                if value.contains(separator) || (shell == Shell::PowerShell && value.contains(';'))
-                {
+                if value.contains(separator) {
                     return Err(EnvError::InvalidPathEntry);
                 }
                 5 * key + 2 * quoted_len(value, shell) + 175
@@ -170,7 +181,7 @@ fn render_posix(o: &mut String, c: &EnvChange) {
             quote(o, value, Shell::Sh);
         }
         EnvChange::Unset { key } => {
-            o.push_str("unset ");
+            o.push_str("unset -v ");
             o.push_str(key);
         }
         EnvChange::PathPrepend { key, value } => {
@@ -191,8 +202,11 @@ fn render_posix(o: &mut String, c: &EnvChange) {
 fn render_fish(o: &mut String, c: &EnvChange) {
     match c {
         EnvChange::Set { key, value } => {
-            let _ = write!(o, "set -gx {key} ");
-            quote(o, value, Shell::Fish);
+            let _ = write!(o, "set -gx {key}");
+            if key != "PATH" || !value.is_empty() {
+                o.push(' ');
+                quote(o, value, Shell::Fish);
+            }
         }
         EnvChange::Unset { key } => {
             let _ = write!(o, "if set -qg {key}; set -eg {key}; end");
@@ -270,8 +284,9 @@ fn render_nu(o: &mut String, c: &EnvChange) {
 }
 
 fn render_nu_path(out: &mut String, key: &str, value: &str, prepend: bool) {
-    let _ = write!(out, "$env.{key} = if ($env.{key}? | is-empty) {{ ");
+    let _ = write!(out, "$env.{key} = if ($env.{key}? | is-empty)");
     if key.eq_ignore_ascii_case("PATH") {
+        let _ = write!(out, " or ($env.{key} == [\"\"]) {{ ");
         nu_list_entry(out, value);
         let _ = write!(out, " }} else {{ ");
         if prepend {
@@ -287,6 +302,7 @@ fn render_nu_path(out: &mut String, key: &str, value: &str, prepend: bool) {
             nu_list_entry(out, value);
         }
     } else {
+        out.push_str(" { ");
         quote(out, value, Shell::Nushell);
         out.push_str(" } else { ");
         if prepend {

@@ -22,9 +22,11 @@ name expands to an empty string unless the template supplies a default.
 ```rust
 use neotales_env::expand_with;
 
-let bin = expand_with("$ROOT/bin", |name| (name == "ROOT").then_some("/opt/demo"))?;
-assert_eq!(bin, "/opt/demo/bin");
-# Ok::<(), neotales_env::EnvError>(())
+fn main() -> neotales_env::Result<()> {
+    let bin = expand_with("$ROOT/bin", |name| (name == "ROOT").then_some("/opt/demo"))?;
+    assert_eq!(bin, "/opt/demo/bin");
+    Ok(())
+}
 ```
 
 **Keep assignments in a scope.** Use `ExpandOptions::expand_in` when assignments should
@@ -34,34 +36,48 @@ process by default, and `$(...)` stays literal unless you supply a command runne
 ```rust
 use neotales_env::{Environment, ExpandOptions, Platform};
 
-let mut scope = Environment::new(Platform::Unix);
-let mut options = ExpandOptions::new();
-assert_eq!(options.expand_in("${ROOT:=/opt/demo}/bin", &mut scope)?, "/opt/demo/bin");
-assert_eq!(scope.get("ROOT"), Some("/opt/demo"));
-# Ok::<(), neotales_env::EnvError>(())
+fn main() -> neotales_env::Result<()> {
+    let mut scope = Environment::new(Platform::Unix);
+    let mut options = ExpandOptions::new();
+    assert_eq!(
+        options.expand_in("${ROOT:=/opt/demo}/bin", &mut scope)?,
+        "/opt/demo/bin"
+    );
+    assert_eq!(scope.get("ROOT"), Some("/opt/demo"));
+    Ok(())
+}
 ```
 
 **Preview edits and render a script.** `EnvDiff` applies to the target platform
 of the supplied `Environment`. It can also render scripts for `sh`, Bash, Zsh,
 Fish, PowerShell 7.5 or later, and Nushell.
 
+Authorize the keys and directories before sourcing a script. For a child
+process, prefer applying the diff to an explicit base and passing the result
+with `Command::env_clear().envs(...)`.
+
 ```rust
 use neotales_env::{EnvDiff, Environment, Platform, Shell};
 
-let mut base = Environment::new(Platform::Unix);
-base.insert("PATH", "/usr/bin")?;
-let mut changes = EnvDiff::new();
-changes.path_prepend("PATH", "/opt/demo/bin")?;
-assert_eq!(changes.apply(&base)?.path(), Some("/opt/demo/bin:/usr/bin"));
-assert_eq!(changes.render(Shell::Sh)?, "export PATH='/opt/demo/bin'\"${PATH:+:${PATH}}\"");
-assert!(changes.render(Shell::Fish)?.contains("set -gx --path PATH"));
-# Ok::<(), neotales_env::EnvError>(())
+fn main() -> neotales_env::Result<()> {
+    let mut base = Environment::new(Platform::Unix);
+    base.insert("PATH", "/usr/bin")?;
+    let mut changes = EnvDiff::new();
+    changes.path_prepend("PATH", "/opt/demo/bin")?;
+    assert_eq!(changes.apply(&base)?.path(), Some("/opt/demo/bin:/usr/bin"));
+    assert_eq!(
+        changes.render(Shell::Sh)?,
+        "export PATH='/opt/demo/bin'\"${PATH:+:${PATH}}\""
+    );
+    assert!(changes.render(Shell::Fish)?.contains("set -gx --path PATH"));
+    Ok(())
+}
 ```
 
-Authorize keys and PATH entries before sourcing a script. For a child process,
-prefer setting bindings directly with `Command::env` and `Command::env_remove`.
-Use [`process`] only when you want to read the running process. Its strict
-snapshot preserves empty values and rejects non-Unicode data.
+Use the [`process` module](https://docs.rs/neotales-env/latest/neotales_env/process/index.html)
+only when you want to read the running process. `process::vars()` preserves
+empty values and rejects unrepresentable bindings, including non-Unicode data.
+`process::has_var` can detect a non-Unicode binding that `process::get_var` cannot read.
 
 ## Licence
 

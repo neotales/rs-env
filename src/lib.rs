@@ -11,7 +11,7 @@ mod shell;
 
 pub use diff::{EnvChange, EnvDiff};
 pub use environment::{Environment, Iter};
-pub use error::{EnvError, LimitKind, Result};
+pub use error::{EnvError, LimitKind, Result, SyntaxReason};
 pub use expand::{ExpandOptions, expand, expand_with};
 pub use path::{
     Platform, append_path_platform, has_path_platform, prepend_path_platform, split_path,

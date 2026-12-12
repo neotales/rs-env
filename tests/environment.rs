@@ -191,10 +191,14 @@ fn invalid_values_never_enter_diffs_or_environments() {
     }
     let mut diff = EnvDiff::new();
     diff.path_prepend("OK", "one;two").unwrap();
-    assert_eq!(
-        diff.render(Shell::PowerShell),
-        Err(EnvError::InvalidPathEntry)
-    );
+    if Platform::host() == Platform::Windows {
+        assert_eq!(
+            diff.render(Shell::PowerShell),
+            Err(EnvError::InvalidPathEntry)
+        );
+    } else {
+        assert!(diff.render(Shell::PowerShell).is_ok());
+    }
 }
 
 #[test]
@@ -229,10 +233,15 @@ fn diagnostics_do_not_echo_sensitive_fields() {
         .with_command_runner(|_| Err(SECRET.to_owned()));
     let errors = [
         env.insert("AUDIT_SECRET=wrong", "").unwrap_err(),
+        options.expand("${NAME:-AUDIT_SECRET").unwrap_err(),
         options.expand("${NAME:?AUDIT_SECRET}").unwrap_err(),
         options.expand("${NAME:=test}").unwrap_err(),
         options.expand("$(a)").unwrap_err(),
     ];
+    assert_eq!(
+        errors[1].to_string(),
+        "invalid expansion syntax: missing closing brace"
+    );
     for error in errors {
         assert!(!format!("{error:?} {error}").contains(SECRET));
     }

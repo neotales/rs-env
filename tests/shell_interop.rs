@@ -1,6 +1,6 @@
 //! Real-shell tests that inspect the exported environment of a disposable child.
 
-use neotales_env::{EnvDiff, Environment, Platform, Shell, process};
+use neotales_env::{EnvDiff, EnvError, Environment, Platform, Shell, process};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -82,6 +82,7 @@ fn exported_child() {
             println!("NEOTALES_DUMP {key} = {}", hex(&value));
         }
     }
+    println!("NEOTALES_DUMP_COMPLETE");
 }
 
 fn hex(value: &str) -> String {
@@ -97,7 +98,7 @@ fn assert_exported(
     name: &str,
     shell: Shell,
     mut command: Command,
-    diff: &EnvDiff,
+    script: &str,
     expected: &Environment,
 ) {
     let call = match shell {
@@ -108,7 +109,7 @@ fn assert_exported(
         _ => "\"$NEOTALES_PROBE_EXE\" --exact exported_child --nocapture",
     };
     let output = command
-        .arg(format!("{}\n{call}", diff.render(shell).unwrap()))
+        .arg(format!("{script}\n{call}"))
         .env(PROBE, "1")
         .env("NEOTALES_PROBE_EXE", std::env::current_exe().unwrap())
         .output()
@@ -119,6 +120,10 @@ fn assert_exported(
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.lines().any(|line| line == "NEOTALES_DUMP_COMPLETE"),
+        "{name}: export probe did not complete"
+    );
     for key in KEYS {
         let prefix = format!("NEOTALES_DUMP {key} = ");
         let actual = stdout.lines().find_map(|line| line.strip_prefix(&prefix));
@@ -139,6 +144,11 @@ fn round_trip(name: &str, shell: Shell, executable: &PathBuf, flags: &[&str]) {
     let separator = platform.path_separator();
     let path = platform.path_key();
     let mut diff = EnvDiff::new();
+    let final_dir = if shell == Shell::PowerShell && platform == Platform::Unix {
+        "one;two"
+    } else {
+        "last"
+    };
     diff.set("NEOTALES_VALUE", VALUE)
         .unwrap()
         .set("NEOTALES_EMPTY", "")
@@ -153,7 +163,7 @@ fn round_trip(name: &str, shell: Shell, executable: &PathBuf, flags: &[&str]) {
         .unwrap()
         .path_prepend("LD_LIBRARY_PATH", ENTRY)
         .unwrap()
-        .path_append("LD_LIBRARY_PATH", "last")
+        .path_append("LD_LIBRARY_PATH", final_dir)
         .unwrap()
         .set("TOOL_DIRS", format!("old{separator}other"))
         .unwrap()
@@ -176,7 +186,7 @@ fn round_trip(name: &str, shell: Shell, executable: &PathBuf, flags: &[&str]) {
         name,
         shell,
         isolated(executable, flags),
-        &diff,
+        &diff.render(shell).unwrap(),
         &diff.apply(&environment).unwrap(),
     );
     if shell == Shell::Nushell {
@@ -190,9 +200,153 @@ fn round_trip(name: &str, shell: Shell, executable: &PathBuf, flags: &[&str]) {
             name,
             shell,
             isolated(executable, flags),
-            &string_path,
+            &string_path.render(shell).unwrap(),
             &string_path.apply(&environment).unwrap(),
         );
+    }
+}
+
+fn path_edges(name: &str, shell: Shell, executable: &PathBuf, flags: &[&str]) {
+    let platform = Platform::host();
+    let key = platform.path_key();
+    let separator = platform.path_separator();
+    let old = format!("{separator}old{separator}{separator}");
+    let fish_old = ".:old:.:.";
+    for (initial, set, visible) in [
+        (None, Some(""), Some("")),
+        (
+            Some(""),
+            None,
+            Some(if shell == Shell::Fish { "." } else { "" }),
+        ),
+        (
+            Some(&old[..]),
+            None,
+            Some(if shell == Shell::Fish { fish_old } else { &old }),
+        ),
+        (
+            None,
+            Some(&old[..]),
+            Some(if shell == Shell::Fish { fish_old } else { &old }),
+        ),
+        (Some("."), None, Some(".")),
+        (None, None, None),
+    ] {
+        for edit in ["none", "prepend", "append"] {
+            let mut command = isolated(executable, flags);
+            let mut diff = EnvDiff::new();
+            let mut prelude = "";
+            if let Some(initial) = initial {
+                command.env(key, initial);
+                if shell == Shell::PowerShell {
+                    // pwsh adds its own directory before the script starts.
+                    // Restore the fixture to test the path as seen by the script.
+                    command.env("NEOTALES_FIXTURE_PATH", initial);
+                    prelude = "$env:PATH = $env:NEOTALES_FIXTURE_PATH\n";
+                }
+            } else if let Some(set) = set {
+                diff.set(key, set).unwrap();
+            } else {
+                // Some interpreters supply a default when PATH is not inherited.
+                diff.unset(key).unwrap();
+            }
+            let mut expected = Environment::new(platform);
+            if let Some(visible) = visible {
+                expected.insert(key, visible).unwrap();
+            }
+            let mut edge = EnvDiff::new();
+            match edit {
+                "prepend" => {
+                    diff.path_prepend(key, "first").unwrap();
+                    edge.path_prepend(key, "first").unwrap();
+                }
+                "append" => {
+                    diff.path_append(key, "last").unwrap();
+                    edge.path_append(key, "last").unwrap();
+                }
+                _ => {}
+            }
+            assert_exported(
+                &format!("{name} PATH inherited={initial:?} set={set:?} edit={edit}"),
+                shell,
+                command,
+                &format!("{prelude}{}", diff.render(shell).unwrap()),
+                &edge.apply(&expected).unwrap(),
+            );
+        }
+    }
+}
+
+fn powershell_inherited_empty_path(executable: &PathBuf, flags: &[&str]) {
+    let platform = Platform::host();
+    let key = platform.path_key();
+    let child = || {
+        let mut command = isolated(executable, flags);
+        command.env(key, "");
+        command
+    };
+    // Observe the actual startup value; the executable prefix differs between
+    // standalone installations and .NET global tools.
+    let output = child().arg("$env:PATH").output().unwrap();
+    assert!(output.status.success());
+    let startup = String::from_utf8(output.stdout).unwrap();
+    let mut expected_base = Environment::new(platform);
+    expected_base
+        .insert(key, startup.trim_end_matches(['\r', '\n']))
+        .unwrap();
+    for prepend in [true, false] {
+        let mut diff = EnvDiff::new();
+        if prepend {
+            diff.path_prepend(key, "first").unwrap();
+        } else {
+            diff.path_append(key, "last").unwrap();
+        }
+        assert_exported(
+            "pwsh inherited empty PATH with startup effects",
+            Shell::PowerShell,
+            child(),
+            &diff.render(Shell::PowerShell).unwrap(),
+            &diff.apply(&expected_base).unwrap(),
+        );
+    }
+}
+
+#[test]
+fn nushell_rejects_case_aliases_across_edit_kinds() {
+    let mut diff = EnvDiff::new();
+    diff.set("REVIEW_CASE", "one").unwrap();
+    diff.path_append("REVIEW_CASE", "two").unwrap();
+    assert!(diff.render(Shell::Nushell).is_ok());
+    diff.unset("review_case").unwrap();
+    assert!(diff.render(Shell::Sh).is_ok());
+    let error = diff.render(Shell::Nushell).unwrap_err();
+    assert_eq!(error, EnvError::NushellKeyCollision);
+    assert_eq!(
+        error.to_string(),
+        "Nushell cannot render distinct environment keys that differ only in ASCII case"
+    );
+    assert!(!format!("{error:?} {error}").contains("REVIEW_CASE"));
+}
+
+#[cfg(unix)]
+#[test]
+fn posix_unset_preserves_same_named_function() {
+    let mut diff = EnvDiff::new();
+    diff.unset("neotales_unset_fixture").unwrap();
+    for (name, shell, flags) in SHELLS {
+        if !matches!(shell, Shell::Sh | Shell::Bash | Shell::Zsh) {
+            continue;
+        }
+        let Some(executable) = locate(name) else {
+            // The round-trip test enforces NEOTALES_REQUIRE_SHELLS.
+            continue;
+        };
+        let script = format!(
+            "neotales_unset_fixture() {{ :; }}\n{}\ncommand -v neotales_unset_fixture >/dev/null",
+            diff.render(shell).unwrap()
+        );
+        let status = isolated(&executable, flags).arg(script).status().unwrap();
+        assert!(status.success(), "{name} removed a function: {status}");
     }
 }
 
@@ -274,6 +428,10 @@ fn round_trip_installed_shells() {
         };
         eprintln!("Testing {name}");
         round_trip(name, shell, &executable, flags);
+        path_edges(name, shell, &executable, flags);
+        if shell == Shell::PowerShell {
+            powershell_inherited_empty_path(&executable, flags);
+        }
         #[cfg(unix)]
         cwd_lookup(name, shell, &executable, flags);
     }

@@ -113,7 +113,8 @@ impl EnvDiff {
         Ok(self)
     }
 
-    /// Records a prepend of one entry, without deduplication.
+    /// Records a prepend of one entry. Unlike [`Environment::prepend_path`],
+    /// this does not deduplicate at the edge.
     ///
     /// # Errors
     ///
@@ -128,7 +129,8 @@ impl EnvDiff {
         self.edit_path(key.into(), value.into(), true)
     }
 
-    /// Records an append of one entry, without deduplication.
+    /// Records an append of one entry. Unlike [`Environment::append_path`],
+    /// this does not deduplicate at the edge.
     ///
     /// # Errors
     ///
@@ -261,12 +263,24 @@ impl EnvDiff {
     /// For PowerShell and Nushell, render PATH edits on the same OS family as
     /// the receiving shell. A whole-list [`Self::set`] is not restricted this way.
     ///
+    /// Fish normalizes an inherited empty `PATH=""` and the empty fields of a
+    /// nonempty list (such as `set -gx PATH ':old::'`) to `.`. A diff setting
+    /// `PATH` to `""` exports an empty list instead. Nushell looks up names
+    /// case-insensitively even on Unix, including inherited names.
+    /// PowerShell can prefix its executable directory to `PATH` at startup;
+    /// rendered edits use the binding visible to the script.
+    ///
+    /// For security-sensitive callers or when exact native bindings matter,
+    /// prefer applying the diff to an explicit base with [`Self::apply`] and
+    /// passing its bindings to a child with `Command::env_clear().envs(...)`.
+    ///
     /// # Errors
     ///
     /// Returns [`EnvError::InvalidPathEntry`] for entries containing a separator
     /// rejected by the target [`Shell`]. POSIX shells and Fish reject `:`.
-    /// Nushell and PowerShell reject the host separator. PowerShell also
-    /// rejects `;` on Unix.
+    /// Nushell and PowerShell reject only the host separator. Returns
+    /// [`EnvError::NushellKeyCollision`] if a Nushell diff contains distinct
+    /// spellings of the same ASCII case-insensitive key.
     pub fn render(&self, shell: Shell) -> Result<String> {
         shell::render(&self.changes, shell)
     }

@@ -31,6 +31,18 @@ fn pure_defaults_and_explicit_scopes() {
         options.expand("${EMPTY:=local}/$empty").unwrap(),
         "local/local"
     );
+
+    let mut unix_scope = Environment::new(Platform::Unix);
+    unix_scope.insert("path", "scope").unwrap();
+    let mut options = ExpandOptions::new()
+        .with_environment(&base)
+        .with_get(|name| (name == "Path").then(String::new));
+    assert_eq!(
+        options
+            .expand_in("$path/$PATH/${Path:-empty getter}", &mut unix_scope)
+            .unwrap(),
+        "scope/one/empty getter"
+    );
 }
 
 #[test]
@@ -220,11 +232,88 @@ fn command_runner_receives_lexed_words_without_resplitting() {
 }
 
 #[test]
+fn disabled_commands_keep_nested_delimiters_opaque() {
+    let reads = Cell::new(0);
+    let writes = Cell::new(0);
+    let mut options = ExpandOptions::new()
+        .with_windows_variables(true)
+        .with_get(|_| {
+            reads.set(reads.get() + 1);
+            Some("expanded".to_owned())
+        })
+        .with_set(|_, _| {
+            writes.set(writes.get() + 1);
+            Ok(())
+        });
+    let braced = "$(echo ${A:-x)$DEMO}) / $DEMO";
+    // Resolve the final reference from scope so the full output is byte-exact
+    // and any getter call necessarily came from inside the opaque command.
+    let mut scope = Environment::new(Platform::Unix);
+    scope.insert("DEMO", "$DEMO").unwrap();
+    assert_eq!(options.expand_in(braced, &mut scope).unwrap(), braced);
+    for input in [
+        "$(echo ${A:-x)$DEMO})",
+        r#"$(outer "$(inner "a)b $DEMO")")"#,
+        r#"$(outer \) '$DEMO' "$(inner \" \) %bad name%)" ${A:=${B:-x)$DEMO}})"#,
+        "$(echo ${not a template reference})",
+    ] {
+        assert_eq!(options.expand(input).unwrap(), input);
+    }
+    assert_eq!(reads.get(), 0);
+    assert_eq!(writes.get(), 0);
+    assert_eq!(scope.len(), 1);
+
+    assert_eq!(
+        options.expand(braced).unwrap(),
+        "$(echo ${A:-x)$DEMO}) / expanded"
+    );
+    assert_eq!(reads.get(), 1);
+}
+
+#[test]
+fn operand_structure_is_eager_but_ordinary_references_are_lazy() {
+    let reads = Cell::new(0);
+    let mut options = ExpandOptions::new()
+        .with_windows_variables(true)
+        .with_get(|name| {
+            reads.set(reads.get() + 1);
+            (name == "PRESENT").then(|| "present".to_owned())
+        });
+    for input in [
+        "${A:-$(unfinished}",
+        "${PRESENT:-$(unfinished}",
+        "${PRESENT:-${:malformed}}",
+        "${PRESENT:?${:malformed}}",
+    ] {
+        assert!(matches!(
+            options.expand(input),
+            Err(EnvError::Syntax { .. })
+        ));
+    }
+    assert_eq!(reads.get(), 0);
+    let error = options.expand("${A:-$(unfinished}").unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "invalid expansion syntax: missing closing command parenthesis"
+    );
+    assert_eq!(
+        options.expand("${PRESENT:-$0 %bad name%}").unwrap(),
+        "present"
+    );
+    assert!(matches!(
+        options.expand("${A:?literal $0 %bad name%}"),
+        Err(EnvError::Required { message }) if message == "literal $0 %bad name%"
+    ));
+}
+
+#[test]
 fn malformed_command_never_calls_runner() {
+    let calls = Cell::new(0);
     let mut options = ExpandOptions::new()
         .with_windows_variables(true)
         .with_command_runner(|_| {
-            panic!("runner received a malformed command");
+            calls.set(calls.get() + 1);
+            Ok("ran".to_owned())
         });
     for input in [
         "$(echo 'unclosed)",
@@ -234,12 +323,46 @@ fn malformed_command_never_calls_runner() {
         "$(echo $(inner) 'unclosed)",
         "$(   )",
         "$(echo %bad name%)",
+        "$(echo $(inner) ${A:-%bad name%})",
+        r#"$(echo "$(inner)" "${PRESENT:-${A:=%open}}")"#,
+        "$(echo $(inner) ${A:-$0})",
+        "$(echo $(inner) ${A:-${:malformed}})",
     ] {
         assert!(
             matches!(options.expand(input), Err(EnvError::Syntax { .. })),
             "{input}"
         );
+        assert_eq!(calls.get(), 0, "{input}");
     }
+}
+
+#[test]
+fn preflight_checks_unselected_operands_without_evaluating_them() {
+    let mut scope = Environment::new(Platform::Unix);
+    scope.insert("PRESENT", "present").unwrap();
+    let calls = Cell::new(0);
+    let mut options = ExpandOptions::new()
+        .with_windows_variables(true)
+        .with_get(|_| panic!("preflight looked up an operand"))
+        .with_set(|_, _| panic!("preflight assigned an operand"))
+        .with_command_runner(|argv| {
+            calls.set(calls.get() + 1);
+            assert_eq!(argv, ["outer", "present"]);
+            Ok("ran".to_owned())
+        });
+    assert!(matches!(
+        options.expand_in("$(outer ${PRESENT:-%bad name%})", &mut scope),
+        Err(EnvError::Syntax { .. })
+    ));
+    assert_eq!(calls.get(), 0);
+    assert_eq!(
+        options
+            .expand_in("$(outer ${PRESENT:-${A:=$(inner %VALID%)}})", &mut scope)
+            .unwrap(),
+        "ran"
+    );
+    assert_eq!(calls.get(), 1);
+    assert_eq!(scope.len(), 1);
 }
 
 #[test]
@@ -254,6 +377,17 @@ fn budgets_cover_literals_utf8_lookups_and_nested_work() {
     let mut deep = ExpandOptions::new().with_max_depth(usize::MAX);
     let template = "${A:-".repeat(129) + &"}".repeat(129);
     assert_eq!(deep.expand(&template), error(LimitKind::Depth));
+    assert_eq!(
+        depth.expand(r#"$(outer "$(inner)")"#).unwrap(),
+        r#"$(outer "$(inner)")"#
+    );
+    for template in [
+        r#"$(outer "$(inner ${A:-ok})")"#,
+        "$(outer ((plain)))",
+        "$(outer ${A:-${B:-ok}})",
+    ] {
+        assert_eq!(depth.expand(template), error(LimitKind::Depth));
+    }
 
     let mut input = ExpandOptions::new().with_max_input_bytes(2);
     assert_eq!(input.expand("é").unwrap(), "é");

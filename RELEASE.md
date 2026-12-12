@@ -11,17 +11,8 @@ crate only if `Cargo.toml` says `version = "0.3.1"`. The `version` job fails the
 run otherwise, so a tag can never publish a version that differs from what is in
 the tree.
 
-Bump the version, commit, push, then tag that commit:
-
-```sh
-cargo publish --dry-run --locked
-git tag v0.3.1
-git push origin dev
-git push origin v0.3.1
-```
-
-The one exception is a new crate's first version, which is uploaded by hand and
-never from a tag. That is the next section.
+Follow the [later release procedure](#later-releases) before pushing any
+publishing tag. A new crate's first version is uploaded by hand.
 
 ## First publish of a new crate
 
@@ -71,10 +62,19 @@ Use `cargo package --list --locked` to see which files ship in the crate.
 1. Bump the version in `Cargo.toml`, regenerate `Cargo.lock`, and run the
    [verification checks](AGENTS.md#verification) on the candidate. Commit the
    manifest and lockfile together.
-2. Push the commit.
-3. Tag it `vX.Y.Z` and push the tag.
-4. The workflow runs the checks, then a publish dry run, then publishes
-   with a token minted for that run.
+2. Push the candidate commit and wait for green **hosted CI on that exact
+   commit SHA**: Linux with all seven shell executables, plus the macOS and
+   Windows lanes. Verify the run's SHA, not a branch badge or a run on a
+   different commit. The tag workflow's smaller shell lane does not replace
+   this check.
+3. Create a local annotated tag at the verified SHA, for example
+   `git tag -a v0.3.1 <verified-sha> -m "0.3.1"`. In a disposable detached
+   checkout of the tag, confirm that `HEAD` is the verified SHA and the tree
+   is clean. Run `TAG=v0.3.1 vjs .github/scripts/check-tag-version.vts` and
+   `cargo publish --dry-run --locked` from that checkout.
+4. After the detached-tag checks pass and the release owner gives the go-ahead,
+   push only the annotated tag (`git push origin v0.3.1`). The tag workflow
+   checks, dry-runs, then publishes with a token minted for that run.
 
 Do not dispatch a manual run on a tag. Tags are reserved for releases.
 

@@ -11,9 +11,10 @@ reads and shell rendering in disposable children with synthetic environments.
 
 Use the pinned Rust 1.100.0 toolchain and install `wasm32-unknown-unknown` for it.
 `NEOTALES_REQUIRE_SHELLS` accepts comma-separated executable names. Add `dash`,
-`zsh`, `fish`, `pwsh`, and `nu` to exercise all renderers on Unix. PowerShell
-7.5 or later is required to test empty values. Unavailable optional shells
-report a skip. Unavailable required shells fail the test.
+`zsh`, `fish`, `pwsh`, and `nu` to exercise all renderers on Unix. CI pins
+Nushell 0.117.0 and PowerShell 7.7.1; use PowerShell 7.5 or later for empty
+value support. Unavailable optional shells report a skip; unavailable required
+shells fail the test.
 
 ```sh
 cargo fmt --all -- --check

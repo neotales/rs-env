@@ -3,7 +3,8 @@ use std::fmt;
 
 use crate::error::check_value;
 use crate::{
-    EnvError, Environment, LimitKind, Platform, Result, name_continue, name_start, valid_name,
+    EnvError, Environment, LimitKind, Platform, Result, SyntaxReason, name_continue, name_start,
+    valid_name,
 };
 
 type Getter<'a> = Box<dyn FnMut(&str) -> Option<String> + 'a>;
@@ -27,17 +28,24 @@ const DEFAULTS: Settings = Settings {
 ///
 /// Names match `[A-Za-z_][A-Za-z0-9_]*`. Both `$NAME` and `${NAME}` return
 /// the value literally, without expanding its contents. Missing values expand
-/// to empty text. For missing **or empty** values:
+/// to empty text. A non-ASCII character ends an unbraced name; non-ASCII
+/// characters are not allowed in a braced name. For missing **or empty** values:
 ///
 /// - `${NAME:-word}` and `${NAME:word}` expand and return `word`.
 /// - `${NAME:=word}` expands `word` once and stores the result in the scope.
 /// - `${NAME:?message}` returns [`EnvError::Required`] with the literal message.
 ///
 /// Unselected operands do not look up values, assign, or call the command runner.
+/// Nested `${...}` is checked for structural errors even in unselected operands
+/// and literal `:?` messages. Otherwise, unbraced and percent references in
+/// those operands are not checked, except during enabled command preflight.
 /// `$$` is a literal dollar. A run of backslashes before `$` emits one backslash
 /// per pair. An odd final backslash makes `$` literal. Inside brace operands the
 /// same rule applies to `{` and `}`. Other backslashes outside commands are literal.
-/// Without a runner, `$(...)` stays literal, including references inside it.
+/// Without a runner, `$(...)` stays byte-for-byte literal, including references
+/// inside it. Delimiter scanning still observes the nesting limit. An unclosed
+/// opaque command at the top level stays literal through end of input; inside
+/// a brace operand it is a syntax error.
 pub struct ExpandOptions<'a> {
     settings: Settings,
     get: Option<Getter<'a>>,
@@ -90,6 +98,8 @@ impl<'a> ExpandOptions<'a> {
 
     /// Installs a callback that receives the expanded `:=` value before it is
     /// written to the scope. If it fails, the target is not written.
+    /// Classify typed callback errors before converting them to text; the crate
+    /// stores only the message and omits it from default error formatting.
     #[must_use]
     pub fn with_set(
         mut self,
@@ -116,7 +126,8 @@ impl<'a> ExpandOptions<'a> {
 
     /// Supplies positional arguments indexed from zero. Argument zero is the
     /// first supplied value. Missing indices, including overflow, expand as
-    /// unset. Positional arguments support fallbacks but cannot be assigned.
+    /// unset. Positional arguments are available on every platform, support
+    /// fallbacks, and cannot be assigned.
     #[must_use]
     pub fn with_unix_args(
         mut self,
@@ -134,9 +145,16 @@ impl<'a> ExpandOptions<'a> {
     /// Unquoted backslashes quote the next character. Expanded values are not
     /// split, and the runner's returned text is not trimmed or expanded.
     ///
+    /// Before evaluating any command argument, the parser checks the syntax of
+    /// the whole substitution, including nested commands and expandable
+    /// operands, even if an operand is not selected. Literal `:?` messages
+    /// retain the structural checks described on [`ExpandOptions`].
+    ///
     /// The crate does not spawn a process. If you do so in the runner, authorize
     /// the program and arguments and enforce your own time and capture limits.
     /// This crate can check the size of the returned string only after the call.
+    /// Classify typed runner errors before converting them to text; the crate
+    /// stores only the message and omits it from default error formatting.
     #[must_use]
     pub fn with_command_runner(
         mut self,
@@ -195,9 +213,14 @@ impl<'a> ExpandOptions<'a> {
         self.expand_in(value, &mut Environment::new(platform))
     }
 
-    /// Expands with a caller-supplied scope. The scope takes precedence over
-    /// fallback reads. Successful assignments remain in it even if a later
-    /// part of the expansion fails. Callback side effects are not rolled back.
+    /// Expands with a caller-supplied scope. Named lookups check the current
+    /// scope, then the getter, then the fallback environment. An empty hit
+    /// masks later sources, but can select a brace operand. Each environment
+    /// uses its own platform's key comparison, even if the two platforms differ.
+    /// The getter receives the spelling in the template.
+    ///
+    /// Successful assignments remain in the scope even if a later part fails.
+    /// Callback side effects are not rolled back.
     ///
     /// # Errors
     ///
@@ -328,7 +351,15 @@ impl<'value, Lookup: FnMut(&str) -> Option<Cow<'value, str>>> Evaluation<'_, '_,
                     input = &input[1..];
                 }
             } else {
-                let (part, consumed) = grammar.reference(input, depth)?;
+                let (part, consumed) = match grammar.reference(input, depth, Scan::Structure) {
+                    Err(EnvError::Syntax { .. })
+                        if !in_braces && !grammar.commands && input.starts_with("$(") =>
+                    {
+                        // At top level an unterminated opaque command owns the rest of the input.
+                        return out.push(input);
+                    }
+                    reference => reference?,
+                };
                 self.part(part, out, depth)?;
                 input = &input[consumed..];
             }
@@ -475,10 +506,8 @@ const fn limit(kind: LimitKind) -> EnvError {
     EnvError::LimitExceeded { kind }
 }
 
-fn syntax(message: &str) -> EnvError {
-    EnvError::Syntax {
-        message: message.to_owned(),
-    }
+const fn syntax(reason: SyntaxReason) -> EnvError {
+    EnvError::Syntax { reason }
 }
 
 const fn marker(byte: u8, windows: bool) -> bool {
@@ -521,18 +550,28 @@ enum Operator {
     Required,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Scan {
+    // Find operand boundaries and validate nested braced references.
+    Structure,
+    // Also validate ordinary references, even in operands not evaluated later.
+    Preflight,
+    // Find boundaries only, without interpreting the command as a template.
+    Opaque,
+}
+
 impl Syntax {
-    fn reference(self, input: &str, depth: usize) -> Result<(Part<'_>, usize)> {
+    fn reference(self, input: &str, depth: usize, scan: Scan) -> Result<(Part<'_>, usize)> {
         if let Some(tail) = input.strip_prefix('%') {
             let end = tail
                 .find('%')
-                .ok_or_else(|| syntax("missing closing percent sign"))?;
+                .ok_or_else(|| syntax(SyntaxReason::MissingClosingPercent))?;
             if end == 0 {
                 return Ok((Part::Text("%"), 2));
             }
             let name = &tail[..end];
             if !valid_name(name) {
-                return Err(syntax("invalid percent reference name"));
+                return Err(syntax(SyntaxReason::InvalidPercentName));
             }
             return Ok((
                 Part::Variable {
@@ -546,7 +585,7 @@ impl Syntax {
         let tail = &input[1..];
         match tail.as_bytes().first() {
             Some(b'$') => Ok((Part::Text("$"), 2)),
-            Some(b'{') => self.braced(&tail[1..], depth + 1),
+            Some(b'{') => self.braced(&tail[1..], depth + 1, scan),
             Some(b'(') => self.read_command(input, depth + 1),
             Some(byte) if name_continue(*byte) => {
                 let name = self.name(tail)?;
@@ -575,10 +614,10 @@ impl Syntax {
         {
             return Ok(name);
         }
-        Err(syntax("invalid or missing variable name"))
+        Err(syntax(SyntaxReason::InvalidVariableName))
     }
 
-    fn braced(self, input: &str, depth: usize) -> Result<(Part<'_>, usize)> {
+    fn braced(self, input: &str, depth: usize, scan: Scan) -> Result<(Part<'_>, usize)> {
         check_limit(depth, self.max_depth, LimitKind::Depth)?;
         let name = self.name(input)?;
         let rest = &input[name.len()..];
@@ -597,13 +636,19 @@ impl Syntax {
             [b':', b'=', ..] => (Operator::Assign, 2),
             [b':', b'?', ..] => (Operator::Required, 2),
             [b':', ..] => (Operator::Default, 1),
-            _ => return Err(syntax("expected a brace operator or closing brace")),
+            [] => return Err(syntax(SyntaxReason::MissingClosingBrace)),
+            _ => return Err(syntax(SyntaxReason::ExpectedBraceOperatorOrClose)),
         };
         if matches!(op, Operator::Assign) && name.as_bytes()[0].is_ascii_digit() {
-            return Err(syntax("cannot assign to a positional argument"));
+            return Err(syntax(SyntaxReason::PositionalAssignment));
         }
         let body = &rest[offset..];
-        let end = self.operand_end(body, depth)?;
+        let operand_scan = if matches!(op, Operator::Required) {
+            Scan::Structure
+        } else {
+            scan
+        };
+        let end = self.operand_end(body, depth, operand_scan)?;
         Ok((
             Part::Variable {
                 name,
@@ -614,7 +659,7 @@ impl Syntax {
         ))
     }
 
-    fn operand_end(self, body: &str, depth: usize) -> Result<usize> {
+    fn operand_end(self, body: &str, depth: usize, scan: Scan) -> Result<usize> {
         let mut cursor = 0;
         let mut braces = 0;
         let bytes = body.as_bytes();
@@ -634,29 +679,50 @@ impl Syntax {
                     braces -= 1;
                     cursor += 1;
                 }
-                b'$' if matches!(bytes.get(cursor + 1), Some(b'$' | b'{' | b'(')) => {
-                    let (_, consumed) = self.reference(&body[cursor..], depth + braces)?;
+                b'$' if scan == Scan::Opaque => {
+                    cursor += self.opaque_reference(&body[cursor..], depth + braces)?;
+                }
+                b'$' if scan == Scan::Preflight
+                    || matches!(bytes.get(cursor + 1), Some(b'$' | b'{' | b'(')) =>
+                {
+                    let (_, consumed) = self.reference(&body[cursor..], depth + braces, scan)?;
+                    cursor += consumed;
+                }
+                b'%' if scan == Scan::Preflight && self.windows => {
+                    let (_, consumed) = self.reference(&body[cursor..], depth + braces, scan)?;
                     cursor += consumed;
                 }
                 _ => cursor += 1,
             }
         }
-        Err(syntax("missing closing brace"))
+        Err(syntax(SyntaxReason::MissingClosingBrace))
+    }
+
+    fn opaque_reference(self, input: &str, depth: usize) -> Result<usize> {
+        match input.as_bytes().get(1) {
+            Some(b'$') => Ok(2),
+            Some(b'{') => {
+                check_limit(depth + 1, self.max_depth, LimitKind::Depth)?;
+                Ok(3 + self.operand_end(&input[2..], depth + 1, Scan::Opaque)?)
+            }
+            Some(b'(') => self
+                .read_command(input, depth + 1)
+                .map(|(_, consumed)| consumed),
+            _ => Ok(1),
+        }
     }
 
     fn read_command(self, input: &str, depth: usize) -> Result<(Part<'_>, usize)> {
-        if self.commands {
-            check_limit(depth, self.max_depth, LimitKind::Depth)?;
-        }
-        let mut lexer = CommandLexer::new(&input[2..], self, depth, !self.commands);
+        check_limit(depth, self.max_depth, LimitKind::Depth)?;
+        let mut lexer = CommandLexer::new(&input[2..], self, depth, true);
         let mut has_word = false;
         loop {
-            match lexer.next() {
-                Ok(CommandToken::End) => {
+            match lexer.next()? {
+                CommandToken::End => {
                     let consumed = lexer.cursor + 2;
                     let part = if self.commands {
                         if !has_word {
-                            return Err(syntax("empty command substitution"));
+                            return Err(syntax(SyntaxReason::EmptyCommand));
                         }
                         Part::Command(&input[2..consumed])
                     } else {
@@ -664,10 +730,8 @@ impl Syntax {
                     };
                     return Ok((part, consumed));
                 }
-                Ok(CommandToken::Part(_)) => has_word = true,
-                Ok(CommandToken::Separator) => {}
-                Err(_) if !self.commands => return Ok((Part::Text(input), input.len())),
-                Err(error) => return Err(error),
+                CommandToken::Part(_) => has_word = true,
+                CommandToken::Separator => {}
             }
         }
     }
@@ -692,19 +756,19 @@ struct CommandLexer<'a> {
     body: &'a str,
     syntax: Syntax,
     depth: usize,
-    opaque: bool,
+    preflight: bool,
     cursor: usize,
     quote: Quote,
     parens: usize,
 }
 
 impl<'a> CommandLexer<'a> {
-    const fn new(body: &'a str, syntax: Syntax, depth: usize, opaque: bool) -> Self {
+    const fn new(body: &'a str, syntax: Syntax, depth: usize, preflight: bool) -> Self {
         Self {
             body,
             syntax,
             depth,
-            opaque,
+            preflight,
             cursor: 0,
             quote: Quote::None,
             parens: 0,
@@ -716,8 +780,8 @@ impl<'a> CommandLexer<'a> {
         let tail = &self.body[self.cursor..];
         let Some(&byte) = tail.as_bytes().first() else {
             return Err(syntax(match self.quote {
-                Quote::None => "missing closing command parenthesis",
-                _ => "unmatched command quote",
+                Quote::None => SyntaxReason::MissingClosingCommand,
+                _ => SyntaxReason::UnmatchedCommandQuote,
             }));
         };
         let token = match (self.quote, byte) {
@@ -729,7 +793,7 @@ impl<'a> CommandLexer<'a> {
                 let escape = self.body[self.cursor..]
                     .chars()
                     .next()
-                    .ok_or_else(|| syntax("dangling command escape"))?;
+                    .ok_or_else(|| syntax(SyntaxReason::DanglingCommandEscape))?;
                 self.literal(escape.len_utf8())
             }
             (Quote::Double, b'\\')
@@ -749,25 +813,31 @@ impl<'a> CommandLexer<'a> {
             }
             (Quote::None, b'(') => {
                 self.parens += 1;
-                if !self.opaque {
-                    check_limit(
-                        self.depth + self.parens,
-                        self.syntax.max_depth,
-                        LimitKind::Depth,
-                    )?;
-                }
+                check_limit(
+                    self.depth + self.parens,
+                    self.syntax.max_depth,
+                    LimitKind::Depth,
+                )?;
                 self.literal(1)
             }
             (Quote::None, b) if b.is_ascii_whitespace() => {
                 self.cursor += 1;
                 Separator
             }
-            (Quote::None | Quote::Double, b'$' | b'%')
-                if !self.opaque && (byte == b'$' || self.syntax.windows) =>
-            {
-                let (part, consumed) = self.syntax.reference(tail, self.depth + self.parens)?;
-                self.cursor += consumed;
-                CommandToken::Part(part)
+            (Quote::None | Quote::Double, b'$' | b'%') if self.reference_marker(byte) => {
+                let depth = self.depth + self.parens;
+                if self.syntax.commands {
+                    let scan = if self.preflight {
+                        Scan::Preflight
+                    } else {
+                        Scan::Structure
+                    };
+                    let (part, consumed) = self.syntax.reference(tail, depth, scan)?;
+                    self.cursor += consumed;
+                    CommandToken::Part(part)
+                } else {
+                    self.literal(self.syntax.opaque_reference(tail, depth)?)
+                }
             }
             _ => {
                 // All delimiters are ASCII. Scanning a span this way cannot cut a UTF-8 character.
@@ -783,7 +853,7 @@ impl<'a> CommandLexer<'a> {
     }
 
     fn delimiter(&self, byte: u8) -> bool {
-        let expansion = !self.opaque && (byte == b'$' || (byte == b'%' && self.syntax.windows));
+        let expansion = self.reference_marker(byte);
         match self.quote {
             Quote::None => {
                 matches!(byte, b'\'' | b'"' | b'\\' | b'(' | b')')
@@ -793,6 +863,10 @@ impl<'a> CommandLexer<'a> {
             Quote::Single => byte == b'\'',
             Quote::Double => matches!(byte, b'"' | b'\\') || expansion,
         }
+    }
+
+    const fn reference_marker(&self, byte: u8) -> bool {
+        byte == b'$' || (byte == b'%' && self.syntax.commands && self.syntax.windows)
     }
     fn quote(&mut self, quote: Quote) -> CommandToken<'a> {
         self.quote = quote;
