@@ -1,0 +1,45 @@
+name: Install mold
+description: Download SHA-256-verified mold 3.0.0 on Linux.
+
+runs:
+  using: composite
+  steps:
+    - name: Download and verify mold 3.0.0
+      if: runner.os == 'Linux'
+      shell: bash
+      env:
+        RUNNER_ARCH_NAME: ${{ runner.arch }}
+      run: |
+        set -euo pipefail
+        version="3.0.0"
+
+        case "${RUNNER_ARCH_NAME}" in
+          X64)
+            asset="mold-${version}-x86_64-linux.tar.gz"
+            expected_sha256="6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189"
+            ;;
+          ARM64)
+            asset="mold-${version}-aarch64-linux.tar.gz"
+            expected_sha256="52c759d3689babaea4c42af2f31062a74ab83e17ffb5a8090232534c67b70577"
+            ;;
+          *)
+            echo "::error::unsupported Linux architecture for mold: ${RUNNER_ARCH_NAME}"
+            exit 1
+            ;;
+        esac
+
+        url="https://github.com/rui314/mold/releases/download/v${version}/${asset}"
+        mold_dir="${RUNNER_TEMP}/mold"
+        archive="${RUNNER_TEMP}/${asset}"
+
+        curl -fsSL -o "${archive}" "${url}"
+        printf '%s  %s\n' "$expected_sha256" "$archive" | sha256sum -c -
+
+        mkdir -p "${mold_dir}"
+        tar -xzf "${archive}" -C "${mold_dir}" --strip-components=1
+        rm -f "${archive}"
+
+        echo "${mold_dir}/bin" >> "$GITHUB_PATH"
+        if [ -z "${MBX_LINKER:-}" ]; then
+          echo "MBX_LINKER=path:${mold_dir}/bin/mold" >> "$GITHUB_ENV"
+        fi

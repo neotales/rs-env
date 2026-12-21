@@ -23,6 +23,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  FORGE_VERSION: v0.2.3
 
 jobs:
   check:
@@ -32,19 +33,122 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            archive: forge-v0.2.3-x86_64-unknown-linux-gnu.tar.gz
+            sha256: 6939a0acb84feeb51ce298de09a2f07b8b926da27bd9021d62ca0ac027f6b432
+            exe: forge
+          - os: macos-latest
+            archive: forge-v0.2.3-aarch64-apple-darwin.tar.gz
+            sha256: 9fd8a1cf9aa30a39a19396dcbc19ee9ab36ffb41aff7a52450598f945d1fffb6
+            exe: forge
+          - os: windows-latest
+            archive: forge-v0.2.3-x86_64-pc-windows-msvc.tar.gz
+            sha256: de69e94701b5cf0fde3437d897d19e08cc676c703d3a9f62cef120362ea42b91
+            exe: forge.exe
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: ci
+          use-cache: "false"
 
       - name: Format
         run: cargo fmt --all -- --check
 
+      # Forge v0.2.3 bundles its codegen plugin for rustc 1.100.1. Keep 1.100.0
+      # as the default (matching rust-toolchain.toml) and install 1.100.1
+      # alongside it so Forge uses its native backend rather than falling back
+      # to LLVM.
+      - name: Install Forge matching toolchain (1.100.1)
+        shell: bash
+        env:
+          RUNNER_OS_NAME: ${{ runner.os }}
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS_NAME" = "Linux" ]; then
+            rustup toolchain install 1.100.1 --no-self-update --profile minimal --component clippy --target wasm32-unknown-unknown
+          else
+            rustup toolchain install 1.100.1 --no-self-update --profile minimal --component clippy
+          fi
+
+      - uses: ./.github/actions/install-mold
+        if: runner.os == 'Linux'
+
+      - name: Configure mold linker for Forge on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          RUNNER_ARCH_NAME: ${{ runner.arch }}
+        run: |
+          set -euo pipefail
+          case "${RUNNER_ARCH_NAME}" in
+            X64)
+              echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+              ;;
+            ARM64)
+              echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+              ;;
+            *)
+              echo "::error::unsupported Linux architecture for mold RUSTFLAGS: ${RUNNER_ARCH_NAME}"
+              exit 1
+              ;;
+          esac
+
+      # Note: mbx is intentionally omitted from Forge jobs because both Forge
+      # and mbx wrap rustc/target directories and are mutually exclusive.
+      - name: Download and verify Forge
+        shell: bash
+        env:
+          ARCHIVE: ${{ matrix.archive }}
+          EXPECTED_SHA256: ${{ matrix.sha256 }}
+          EXE: ${{ matrix.exe }}
+        run: |
+          set -euo pipefail
+          install_dir="${RUNNER_TEMP}/forge"
+          mkdir -p "${install_dir}/bin" "${install_dir}/home" "${install_dir}/store" "${install_dir}/target"
+          url="https://github.com/0xtlt/forge/releases/download/${FORGE_VERSION}/${ARCHIVE}"
+          archive_path="${install_dir}/${ARCHIVE}"
+
+          curl --fail --silent --show-error --location --retry 3 --output "${archive_path}" "${url}"
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual_sha256="$(sha256sum < "${archive_path}" | awk '{print $1}')"
+          else
+            actual_sha256="$(shasum -a 256 < "${archive_path}" | awk '{print $1}')"
+          fi
+          if [ "${actual_sha256}" != "${EXPECTED_SHA256}" ]; then
+            echo "::error::SHA-256 mismatch for ${ARCHIVE}: expected ${EXPECTED_SHA256}, got ${actual_sha256}"
+            exit 1
+          fi
+
+          (cd "${install_dir}" && tar -xzf "${ARCHIVE}" -C bin)
+          rm -f "${archive_path}"
+
+          if [ ! -f "${install_dir}/bin/bin/${EXE}" ]; then
+            echo "::error::expected Forge binary not found at ${install_dir}/bin/bin/${EXE}"
+            ls -la "${install_dir}/bin"
+            exit 1
+          fi
+
+          echo "${install_dir}/bin/bin" >> "${GITHUB_PATH}"
+          {
+            echo "FORGE_HOME=${install_dir}/home"
+            echo "FORGE_STORE=${install_dir}/store"
+            echo "CARGO_TARGET_DIR=${install_dir}/target"
+            if [ "${RUNNER_OS}" = "Windows" ]; then
+              echo "FORGE_EXPERIMENTAL_WINDOWS=1"
+            fi
+          } >> "${GITHUB_ENV}"
+
+      - name: Forge version
+        run: forge +1.100.1 --version
+
       - name: Clippy
-        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+        run: forge +1.100.1 clippy --locked --all-targets --all-features -- -D warnings
 
       - name: Install Unix shells
         if: runner.os == 'Linux'
@@ -84,22 +188,20 @@ jobs:
 
       - name: Check WebAssembly
         if: runner.os == 'Linux'
-        run: |
-          rustup target add wasm32-unknown-unknown
-          cargo check --locked --target wasm32-unknown-unknown
+        run: forge +1.100.1 check --locked --target wasm32-unknown-unknown
 
       - name: Test
         env:
           NEOTALES_REQUIRE_SHELLS: ${{ runner.os == 'Linux' && 'sh,bash,dash,zsh,fish,pwsh,nu' || runner.os == 'macOS' && 'sh,bash,zsh' || 'pwsh' }}
-        run: cargo test --locked --all-targets --all-features
+        run: forge +1.100.1 test --locked --all-targets --all-features
 
       - name: Test documentation
-        run: cargo test --locked --doc --all-features
+        run: forge +1.100.1 test --locked --doc --all-features
 
       - name: Documentation
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --locked --all-features --no-deps
+        run: forge +1.100.1 doc --locked --all-features --no-deps
 
   msrv:
     name: msrv
@@ -107,6 +209,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Installs 1.100.0, the channel in rust-toolchain.toml and the minimum
       # supported version declared in Cargo.toml. Do not float to stable here:
@@ -114,6 +218,16 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: msrv
+          use-cache: "false"
+
+      - uses: ./.github/actions/install-mbx
+
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        with:
+          github-token: ""
+          cache-key-suffix: msrv
+          save-on-pull-request: "false"
+          save-on-workflow-dispatch: "false"
 
       - uses: ./.github/actions/setup-vjs
 
@@ -121,4 +235,6 @@ jobs:
         run: vjs .github/scripts/check-msrv.vts
 
       - name: Test on the minimum supported Rust version
-        run: cargo test --locked --all-targets --all-features
+        env:
+          NEOTALES_REQUIRE_SHELLS: sh,bash
+        run: mbx test --locked --all-targets --all-features
