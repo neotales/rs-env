@@ -1,6 +1,6 @@
 //! Real-shell tests that inspect the exported environment of a disposable child.
 
-use neotales_env::{EnvDiff, EnvError, Environment, Platform, Shell, process};
+use neotales_env::{EnvDiff, EnvErrorKind, Environment, Platform, Shell, process};
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
@@ -384,7 +384,13 @@ fn nushell_rejects_case_aliases_across_edit_kinds() {
     diff.unset("review_case").unwrap();
     assert!(diff.render(Shell::Sh).is_ok());
     let error = diff.render(Shell::Nushell).unwrap_err();
-    assert_eq!(error, EnvError::NushellKeyCollision);
+    assert_eq!(
+        error.kind(),
+        &EnvErrorKind::NushellKeyCollision {
+            first: "REVIEW_CASE".to_owned(),
+            second: "review_case".to_owned(),
+        }
+    );
     assert_eq!(
         error.to_string(),
         "Nushell cannot render distinct environment keys that differ only in ASCII case"

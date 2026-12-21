@@ -1,8 +1,13 @@
 //! Public API regressions for template syntax, scopes, budgets, and callbacks.
 
 use neotales_env::{
-    EnvError, Environment, ExpandOptions, LimitKind, Platform, expand, expand_with,
+    EnvErrorKind, Environment, ExpandOptions, LimitKind, Platform, expand, expand_with,
 };
+
+/// Maps an expansion result to its redacted structured kind for assertions.
+fn kind<T>(result: neotales_env::Result<T>) -> std::result::Result<T, EnvErrorKind> {
+    result.map_err(|error| error.kind().clone())
+}
 use std::cell::Cell;
 
 #[test]
@@ -60,8 +65,8 @@ fn mixed_operators_and_lazy_operands() {
         assert_eq!(expand_with(template, lookup).unwrap(), expected);
     }
     assert!(matches!(
-        expand_with("${A:?${B:-c}}", lookup),
-        Err(EnvError::Required { message }) if message == "${B:-c}"
+        kind(expand_with("${A:?${B:-c}}", lookup)),
+        Err(EnvErrorKind::Required { message, .. }) if message == "${B:-c}"
     ));
     for template in [
         "${:foo}",
@@ -73,7 +78,10 @@ fn mixed_operators_and_lazy_operands() {
         "${A:-a",
     ] {
         assert!(
-            matches!(expand_with(template, lookup), Err(EnvError::Syntax { .. })),
+            matches!(
+                kind(expand_with(template, lookup)),
+                Err(EnvErrorKind::Syntax { .. })
+            ),
             "{template}"
         );
     }
@@ -99,13 +107,13 @@ fn assign_expands_once_before_set_and_keeps_prior_successes() {
             "/demo/bin//demo/bin"
         );
         assert!(matches!(
-            options.expand_in("${B:=ok}${C:=${MISSING:?stop}}", &mut scope),
-            Err(EnvError::Required { .. })
+            kind(options.expand_in("${B:=ok}${C:=${MISSING:?stop}}", &mut scope)),
+            Err(EnvErrorKind::Required { .. })
         ));
         assert_eq!(options.expand_in("$B", &mut scope).unwrap(), "ok");
         assert_eq!(
-            options.expand_in("${N:=bad\0value}", &mut scope),
-            Err(EnvError::NulValue)
+            kind(options.expand_in("${N:=bad\0value}", &mut scope)),
+            Err(EnvErrorKind::NulValue)
         );
     }
     assert_eq!(reads.get(), 1);
@@ -117,8 +125,8 @@ fn assign_expands_once_before_set_and_keeps_prior_successes() {
     assert_eq!(scope.get("N"), None);
     let mut refusing = ExpandOptions::new().with_set(|_, _| Err("private".to_owned()));
     assert!(matches!(
-        refusing.expand_in("${NO:=x}", &mut scope),
-        Err(EnvError::SetFailed { .. })
+        kind(refusing.expand_in("${NO:=x}", &mut scope)),
+        Err(EnvErrorKind::SetFailed { .. })
     ));
     assert_eq!(scope.get("NO"), None);
 }
@@ -155,7 +163,10 @@ fn dollars_backslashes_braces_and_percent_syntax() {
     );
     for input in ["%", "%NAME", "%A B%", "%0%", "%NÖ%"] {
         assert!(
-            matches!(windows.expand(input), Err(EnvError::Syntax { .. })),
+            matches!(
+                kind(windows.expand(input)),
+                Err(EnvErrorKind::Syntax { .. })
+            ),
             "{input}"
         );
     }
@@ -163,7 +174,7 @@ fn dollars_backslashes_braces_and_percent_syntax() {
 
 #[test]
 fn positional_arguments_use_the_same_fallback_rules() {
-    let mut options = ExpandOptions::new().with_unix_args([
+    let mut options = ExpandOptions::new().with_positional_args([
         "program", "", "two", "3", "4", "5", "6", "7", "8", "9", "ten",
     ]);
     assert_eq!(
@@ -179,17 +190,20 @@ fn positional_arguments_use_the_same_fallback_rules() {
         "overflow"
     );
     assert!(
-        matches!(options.expand("${1:?missing}"), Err(EnvError::Required { message }) if message == "missing")
+        matches!(kind(options.expand("${1:?missing}")), Err(EnvErrorKind::Required { message, .. }) if message == "missing")
     );
     for input in ["${1:=bad}", "${+0}", "${1a}", "$1a", "${١}"] {
         assert!(
-            matches!(options.expand(input), Err(EnvError::Syntax { .. })),
+            matches!(
+                kind(options.expand(input)),
+                Err(EnvErrorKind::Syntax { .. })
+            ),
             "{input}"
         );
     }
     assert!(matches!(
-        ExpandOptions::new().expand("${0}"),
-        Err(EnvError::Syntax { .. })
+        kind(ExpandOptions::new().expand("${0}")),
+        Err(EnvErrorKind::Syntax { .. })
     ));
 }
 
@@ -286,8 +300,8 @@ fn operand_structure_is_eager_but_ordinary_references_are_lazy() {
         "${PRESENT:?${:malformed}}",
     ] {
         assert!(matches!(
-            options.expand(input),
-            Err(EnvError::Syntax { .. })
+            kind(options.expand(input)),
+            Err(EnvErrorKind::Syntax { .. })
         ));
     }
     assert_eq!(reads.get(), 0);
@@ -301,8 +315,8 @@ fn operand_structure_is_eager_but_ordinary_references_are_lazy() {
         "present"
     );
     assert!(matches!(
-        options.expand("${A:?literal $0 %bad name%}"),
-        Err(EnvError::Required { message }) if message == "literal $0 %bad name%"
+        kind(options.expand("${A:?literal $0 %bad name%}")),
+        Err(EnvErrorKind::Required { message, .. }) if message == "literal $0 %bad name%"
     ));
 }
 
@@ -329,7 +343,10 @@ fn malformed_command_never_calls_runner() {
         "$(echo $(inner) ${A:-${:malformed}})",
     ] {
         assert!(
-            matches!(options.expand(input), Err(EnvError::Syntax { .. })),
+            matches!(
+                kind(options.expand(input)),
+                Err(EnvErrorKind::Syntax { .. })
+            ),
             "{input}"
         );
         assert_eq!(calls.get(), 0, "{input}");
@@ -351,8 +368,8 @@ fn preflight_checks_unselected_operands_without_evaluating_them() {
             Ok("ran".to_owned())
         });
     assert!(matches!(
-        options.expand_in("$(outer ${PRESENT:-%bad name%})", &mut scope),
-        Err(EnvError::Syntax { .. })
+        kind(options.expand_in("$(outer ${PRESENT:-%bad name%})", &mut scope)),
+        Err(EnvErrorKind::Syntax { .. })
     ));
     assert_eq!(calls.get(), 0);
     assert_eq!(
@@ -367,16 +384,16 @@ fn preflight_checks_unselected_operands_without_evaluating_them() {
 
 #[test]
 fn budgets_cover_literals_utf8_lookups_and_nested_work() {
-    let error = |kind| Err(EnvError::LimitExceeded { kind });
+    let error = |kind| Err(EnvErrorKind::LimitExceeded { kind });
     let mut depth = ExpandOptions::new().with_max_depth(2);
     assert_eq!(depth.expand("${A:-${B:-ok}}").unwrap(), "ok");
     assert_eq!(
-        depth.expand("${A:-${B:-${C:-too deep}}}"),
+        kind(depth.expand("${A:-${B:-${C:-too deep}}}")),
         error(LimitKind::Depth)
     );
     let mut deep = ExpandOptions::new().with_max_depth(usize::MAX);
     let template = "${A:-".repeat(129) + &"}".repeat(129);
-    assert_eq!(deep.expand(&template), error(LimitKind::Depth));
+    assert_eq!(kind(deep.expand(&template)), error(LimitKind::Depth));
     assert_eq!(
         depth.expand(r#"$(outer "$(inner)")"#).unwrap(),
         r#"$(outer "$(inner)")"#
@@ -386,28 +403,34 @@ fn budgets_cover_literals_utf8_lookups_and_nested_work() {
         "$(outer ((plain)))",
         "$(outer ${A:-${B:-ok}})",
     ] {
-        assert_eq!(depth.expand(template), error(LimitKind::Depth));
+        assert_eq!(kind(depth.expand(template)), error(LimitKind::Depth));
     }
 
     let mut input = ExpandOptions::new().with_max_input_bytes(2);
     assert_eq!(input.expand("é").unwrap(), "é");
-    assert_eq!(input.expand("é!"), error(LimitKind::InputBytes));
+    assert_eq!(kind(input.expand("é!")), error(LimitKind::InputBytes));
     let mut output = ExpandOptions::new()
         .with_max_output_bytes(2)
         .with_get(|name| (name == "A").then(|| "é".to_owned()));
     assert_eq!(output.expand("$A").unwrap(), "é");
-    assert_eq!(output.expand("é!"), error(LimitKind::OutputBytes));
-    assert_eq!(output.expand("$A!"), error(LimitKind::OutputBytes));
-    assert_eq!(output.expand("${B:-é!}"), error(LimitKind::OutputBytes));
+    assert_eq!(kind(output.expand("é!")), error(LimitKind::OutputBytes));
+    assert_eq!(kind(output.expand("$A!")), error(LimitKind::OutputBytes));
+    assert_eq!(
+        kind(output.expand("${B:-é!}")),
+        error(LimitKind::OutputBytes)
+    );
     let mut command_output = ExpandOptions::new()
         .with_max_output_bytes(2)
         .with_command_runner(|_| Ok("é!".to_owned()));
-    assert_eq!(command_output.expand("$(a)"), error(LimitKind::OutputBytes));
+    assert_eq!(
+        kind(command_output.expand("$(a)")),
+        error(LimitKind::OutputBytes)
+    );
     let mut command_scratch = ExpandOptions::new()
         .with_max_output_bytes(4)
         .with_command_runner(|_| panic!("argument bytes are over budget"));
     assert_eq!(
-        command_scratch.expand("x$(a $(abc))"),
+        kind(command_scratch.expand("x$(a $(abc))")),
         error(LimitKind::OutputBytes)
     );
 
@@ -420,7 +443,10 @@ fn budgets_cover_literals_utf8_lookups_and_nested_work() {
         });
     assert_eq!(commands.expand("$(outer $(inner))").unwrap(), "x");
     assert_eq!(calls.get(), 2);
-    assert_eq!(commands.expand("$(a)$(b)$(c)"), error(LimitKind::Commands));
+    assert_eq!(
+        kind(commands.expand("$(a)$(b)$(c)")),
+        error(LimitKind::Commands)
+    );
     assert_eq!(calls.get(), 4);
     assert_eq!(commands.expand("$(a)").unwrap(), "x");
     let mut lazy = ExpandOptions::new()
@@ -428,4 +454,213 @@ fn budgets_cover_literals_utf8_lookups_and_nested_work() {
         .with_get(|_| Some("set".to_owned()))
         .with_command_runner(|_| panic!("the operand was not selected"));
     assert_eq!(lazy.expand("${A:-$(ignored)}").unwrap(), "set");
+}
+
+#[test]
+fn trailing_backslash_before_closing_brace_collapses_per_parity() {
+    let lookup = |_: &str| None;
+    // Two backslashes before the closing brace are an escaped pair followed
+    // by the delimiter, so one backslash survives.
+    assert_eq!(
+        expand_with(r"${DIR:-C:\Tools\\}", lookup).unwrap(),
+        r"C:\Tools\"
+    );
+    // A single trailing backslash escapes the brace, leaving it unclosed.
+    assert!(matches!(
+        kind(expand_with(r"${DIR:-C:\Tools\}x", lookup)),
+        Err(EnvErrorKind::Syntax {
+            reason: neotales_env::SyntaxReason::MissingClosingBrace,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn unclosed_brace_with_trailing_backslashes_is_syntax_error_not_panic() {
+    // Regression: an odd trailing backslash run at end of input used to step
+    // the operand scan past the slice end and panic. Without a closing `}`
+    // the scan must report `MissingClosingBrace` instead; the trailing-run
+    // parity collapse only applies in `text`, after a `}` was confirmed.
+    for template in [
+        r"${A:-\",
+        r"${A:-\\\",
+        r"${A:-x\",
+        r"${A:-x\\",
+        r"${A:-\\",
+        r"${A:-${B:-\",
+    ] {
+        assert!(
+            matches!(
+                kind(expand_with(template, |_| None)),
+                Err(EnvErrorKind::Syntax {
+                    reason: neotales_env::SyntaxReason::MissingClosingBrace,
+                    ..
+                })
+            ),
+            "template {template:?} must be MissingClosingBrace, not a panic or success"
+        );
+    }
+}
+
+#[test]
+fn command_args_and_assignment_limits_count_empty_work() {
+    let calls = Cell::new(0);
+    let mut limited = ExpandOptions::new()
+        .with_max_command_args(2)
+        .with_command_runner(|argv| {
+            calls.set(calls.get() + 1);
+            Ok(argv.join(","))
+        });
+    // Three arguments ("a" plus two empty quoted words) exceed two slots,
+    // even though the empty words contribute no bytes.
+    assert_eq!(
+        kind(limited.expand(r#"$(a "" '')"#)),
+        Err(EnvErrorKind::LimitExceeded {
+            kind: LimitKind::CommandArgs
+        })
+    );
+    assert_eq!(calls.get(), 0);
+    let mut exact = ExpandOptions::new()
+        .with_max_command_args(3)
+        .with_command_runner(|argv| Ok(argv.join("|")));
+    assert_eq!(exact.expand(r#"$(a "" '')"#).unwrap(), "a||");
+
+    let mut scope = Environment::new(Platform::Unix);
+    let mut assigns = ExpandOptions::new().with_max_assignments(2);
+    assert_eq!(
+        kind(assigns.expand_in("${A:=}${B:=}${C:=}", &mut scope)),
+        Err(EnvErrorKind::LimitExceeded {
+            kind: LimitKind::Assignments
+        })
+    );
+    assert_eq!(scope.get("A"), Some(""));
+    assert_eq!(scope.get("B"), Some(""));
+    assert_eq!(scope.get("C"), None);
+
+    // Key length is charged against the assignment byte budget.
+    let mut tiny = ExpandOptions::new().with_max_output_bytes(4);
+    assert_eq!(
+        kind(tiny.expand("${LONGKEY:=}")),
+        Err(EnvErrorKind::LimitExceeded {
+            kind: LimitKind::Assignments
+        })
+    );
+}
+
+#[test]
+fn limit_getters_defaults_and_debug_flags() {
+    use neotales_env::MAX_DEPTH;
+    assert_eq!(MAX_DEPTH, 128);
+    let defaults = ExpandOptions::new();
+    assert_eq!(defaults.max_depth(), 16);
+    assert_eq!(defaults.max_input_bytes(), 1024 * 1024);
+    assert_eq!(defaults.max_output_bytes(), 1024 * 1024);
+    assert_eq!(defaults.max_commands(), 32);
+    assert_eq!(defaults.max_command_args(), 1024);
+    assert_eq!(defaults.max_assignments(), 1024);
+    assert_eq!(
+        ExpandOptions::new().with_max_depth(usize::MAX).max_depth(),
+        MAX_DEPTH
+    );
+    assert_eq!(ExpandOptions::new().with_max_depth(0).max_depth(), 0);
+
+    let base = Environment::new(Platform::Unix);
+    let options = ExpandOptions::new()
+        .with_get(|_| None)
+        .with_set(|_, _| Ok(()))
+        .with_environment(&base)
+        .with_positional_args(["hidden-one", "hidden-two"])
+        .with_command_runner(|_| Ok(String::new()))
+        .with_max_command_args(7)
+        .with_max_assignments(9);
+    let debug = format!("{options:?}");
+    for fragment in [
+        "has_get: true",
+        "has_set: true",
+        "has_runner: true",
+        "has_environment: true",
+        "positional_args_len: Some(2)",
+        "max_command_args: 7",
+        "max_assignments: 9",
+    ] {
+        assert!(debug.contains(fragment), "{debug}");
+    }
+    assert!(!debug.contains("hidden-one"));
+    assert!(!debug.contains("hidden-two"));
+    let plain = format!("{:?}", ExpandOptions::new());
+    assert!(plain.contains("has_get: false"));
+    assert!(plain.contains("positional_args_len: None"));
+}
+
+#[test]
+fn get_cow_borrows_and_owns() {
+    let backing = "borrowed-value".to_owned();
+    let mut options = ExpandOptions::new().with_get_cow(|name| match name {
+        "PLAIN" => Some(std::borrow::Cow::Borrowed(backing.as_str())),
+        "OWNED" => Some(std::borrow::Cow::Owned(format!("owned-{name}"))),
+        _ => None,
+    });
+    assert_eq!(
+        options.expand("$PLAIN/$OWNED").unwrap(),
+        "borrowed-value/owned-OWNED"
+    );
+}
+
+#[test]
+fn syntax_errors_carry_reason_and_offset_and_required_redacts() {
+    use neotales_env::{EnvError, SyntaxReason};
+    assert_eq!(
+        std::mem::size_of::<EnvError>(),
+        std::mem::size_of::<usize>()
+    );
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<EnvError>(), 8);
+
+    let error = expand_with("${A", |_| None).unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        EnvErrorKind::Syntax {
+            reason: SyntaxReason::MissingClosingBrace,
+            offset: 3
+        }
+    ));
+    let debug = format!("{error:?}");
+    assert!(debug.contains("MissingClosingBrace"));
+    assert!(debug.contains('3'));
+    // `Display` delegates to the kind, so `source()` is `None` rather than
+    // printing the same message twice in a chain.
+    assert!(std::error::Error::source(&error).is_none());
+    assert_eq!(
+        format!("{error}"),
+        "invalid expansion syntax: missing closing brace"
+    );
+
+    let secret_key = "SECRETKEYNAME";
+    let secret = "SECRET-MESSAGE";
+    let error = expand_with(&format!("${{{secret_key}:?{secret}}}"), |_| None).unwrap_err();
+    // Explicit structured access is available to authorised callers...
+    assert!(matches!(
+        error.kind(),
+        EnvErrorKind::Required { key, message }
+            if key == secret_key && message == secret
+    ));
+    // ...but neither Display nor Debug echoes caller data.
+    let rendered = format!("{error:?} {error}");
+    assert!(!rendered.contains(secret_key), "{rendered}");
+    assert!(!rendered.contains(secret), "{rendered}");
+    assert!(rendered.contains("Required"));
+
+    // Display implementations for the diagnostic enums.
+    assert_eq!(
+        LimitKind::CommandArgs.to_string(),
+        "expansion command argument limit exceeded"
+    );
+    assert_eq!(
+        LimitKind::Assignments.to_string(),
+        "expansion assignment limit exceeded"
+    );
+    assert_eq!(
+        SyntaxReason::MissingClosingBrace.to_string(),
+        "missing closing brace"
+    );
 }

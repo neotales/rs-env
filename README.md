@@ -78,6 +78,32 @@ Use the [`process` module](https://docs.rs/neotales-env/latest/neotales_env/proc
 only when you want to read the running process. `process::vars()` preserves
 empty values and rejects unrepresentable bindings, including non-Unicode data.
 `process::has_var` can detect a non-Unicode binding that `process::get_var` cannot read.
+`process::try_get_var` distinguishes an invalid key or a non-Unicode value
+(an error) from a missing binding (`Ok(None)`). When the operating-system
+block repeats a key, these readers keep the first occurrence, like
+`std::env::var`. On Windows, `=`-prefixed drive-relative pseudo-variables
+such as `=C:` and `=ExitCode` are outside the key domain: strict `vars()`
+rejects them and `vars_lossy()` skips them.
+
+To validate PATH entries against a target other than the host, use
+`render_for` with an explicit `Platform`.
+
+## Security notes 🔒
+
+Expansion is bounded in depth, input and output bytes, command calls,
+command arguments (including empty ones), and assignments (including empty
+ones, charged by key and value length). Error `Display` and `Debug` output
+redacts caller keys, values, messages, and callback text; structured detail
+is available through `EnvError::kind()` for destinations authorised to
+receive it. Nushell rendering escapes control characters, Unicode line
+separators, and bidi controls. Fish rendering sets global exported
+variables, so a function-local variable of the same name shadows the edit
+inside that function.
+
+Values are ordinary heap strings. With `#![forbid(unsafe_code)]` and zero
+external dependencies this crate cannot zeroize memory on drop, so do not
+route secrets through templates, scripts, or error messages that outlive
+their scope when residual memory matters.
 
 ## Licence
 

@@ -10,13 +10,16 @@ pub mod process;
 mod shell;
 
 pub use diff::{EnvChange, EnvDiff};
-pub use environment::{Environment, Iter};
-pub use error::{EnvError, LimitKind, Result, SyntaxReason};
-pub use expand::{ExpandOptions, expand, expand_with};
+pub use environment::{Environment, EnvironmentIter};
+pub use error::{
+    EnvError, EnvErrorKind, InvalidKeyReason, InvalidPathEntryReason, LimitKind, NonUnicodeTarget,
+    Result, SyntaxReason,
+};
+pub use expand::{ExpandOptions, MAX_DEPTH, expand, expand_with};
 pub use path::{
     Platform, append_path_platform, has_path_platform, prepend_path_platform, split_path,
 };
-pub use shell::Shell;
+pub use shell::{ParseShellError, Shell};
 
 fn name_start(byte: u8) -> bool {
     byte.is_ascii_alphabetic() || byte == b'_'

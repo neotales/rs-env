@@ -1,12 +1,12 @@
 use std::borrow::Cow;
 use std::str::Split;
 
-use crate::error::check_value;
+use crate::error::{InvalidPathEntryReason, check_value};
 use crate::{EnvError, Result};
 
 /// Text comparison and PATH conventions for an environment target.
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Platform {
     /// Case-sensitive keys and colon-separated paths.
     Unix,
@@ -52,8 +52,8 @@ impl Platform {
         };
         let first = first.as_ref();
         // A general single-pass iterator cannot tell us the remaining byte length.
-        let estimated_field_size = first.len().min(64) + 1;
-        let estimated_suffix = estimated_field_size.saturating_mul(entries.size_hint().0);
+        let estimated_field_size = first.len().min(64).saturating_add(1);
+        let estimated_suffix = estimated_field_size.saturating_mul(entries.size_hint().0.min(1024));
         let mut output = String::with_capacity(first.len().saturating_add(estimated_suffix));
         output.push_str(first);
         for entry in entries {
@@ -77,6 +77,40 @@ impl Platform {
     #[must_use]
     pub fn has_path(self, value: &str, entry: &str) -> bool {
         !entry.is_empty() && self.split_path(value).any(|part| self.text_eq(part, entry))
+    }
+
+    /// Prepends nonempty fields in input order without deduplicating or
+    /// validating them. See [`prepend_path_platform`] for the text rules.
+    #[must_use]
+    pub fn prepend_path(
+        self,
+        existing: Option<&str>,
+        entries: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> String {
+        prepend_path_platform(existing, entries, self)
+    }
+
+    /// Appends nonempty fields in input order. See
+    /// [`append_path_platform`] for the text rules.
+    #[must_use]
+    pub fn append_path(
+        self,
+        existing: Option<&str>,
+        entries: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> String {
+        append_path_platform(existing, entries, self)
+    }
+
+    /// Removes every field matching `entry` under this platform's comparison
+    /// and rejoins the survivors with the separator, preserving empty fields
+    /// that do not match. Does not validate `entry`.
+    #[must_use]
+    pub fn remove_path(self, value: &str, entry: &str) -> String {
+        let kept: Vec<&str> = self
+            .split_path(value)
+            .filter(|part| !self.text_eq(part, entry))
+            .collect();
+        self.join_path(kept)
     }
 
     pub(crate) fn text_eq(self, left: &str, right: &str) -> bool {
@@ -142,8 +176,14 @@ fn compose(
         return existing.to_owned();
     };
     let first = first.as_ref();
-    let mut output =
-        String::with_capacity(existing.len() + first.len() + usize::from(!existing.is_empty()));
+    let estimated_field = first.len().min(64).saturating_add(1);
+    let estimated_suffix = estimated_field.saturating_mul(entries.size_hint().0.min(1024));
+    let capacity = existing
+        .len()
+        .saturating_add(first.len())
+        .saturating_add(usize::from(!existing.is_empty()))
+        .saturating_add(estimated_suffix);
+    let mut output = String::with_capacity(capacity);
     let mut push = |text: &str| {
         if !text.is_empty() {
             if !output.is_empty() {
@@ -167,8 +207,13 @@ fn compose(
 
 pub(crate) fn check_entry(entry: &str, platform: Option<Platform>) -> Result<()> {
     check_value(entry)?;
-    if entry.is_empty() || platform.is_some_and(|target| entry.contains(target.path_separator())) {
-        return Err(EnvError::InvalidPathEntry);
+    if entry.is_empty() {
+        return Err(EnvError::invalid_path_entry(InvalidPathEntryReason::Empty));
+    }
+    if platform.is_some_and(|target| entry.contains(target.path_separator())) {
+        return Err(EnvError::invalid_path_entry(
+            InvalidPathEntryReason::ContainsSeparator,
+        ));
     }
     Ok(())
 }

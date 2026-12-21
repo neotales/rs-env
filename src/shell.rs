@@ -1,12 +1,31 @@
 //! Shell-specific rendering for environment diffs.
+//!
+//! Rendered scripts contain the actual values being set and are not safe to
+//! log. Values pass through ordinary heap strings; under
+//! `#![forbid(unsafe_code)]` with zero external dependencies this crate
+//! cannot zeroize memory on drop, so rendered scripts and the strings they
+//! were built from may leave residual copies in freed memory.
+//!
+//! Fish rendering uses global exported variables (`set -gx`, and
+//! `set -eg` for a global unset). It therefore does not modify a
+//! function-local variable of the same name: inside a function that declares
+//! a local with that name, the local continues to shadow the global until
+//! the function returns, whereas a top-level script sees the global value.
+//!
+//! Nushell double-quoted rendering escapes every C0/C1 control character,
+//! the Unicode line separators U+2028/U+2029 (and NEL U+0085, a C1 control),
+//! and bidi controls (U+202A..=U+202E, U+2066..=U+2069, U+200E, U+200F and
+//! U+061C) as `\u{...}`, so a value cannot smuggle invisible reordering or
+//! line breaks into a rendered script.
 
+use crate::error::InvalidPathEntryReason;
 use crate::{EnvChange, EnvError, Platform, Result};
 use std::collections::HashMap;
 use std::fmt::Write;
 
 /// A shell dialect supported by the script renderer.
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Shell {
     /// POSIX `sh`.
     Sh,
@@ -15,7 +34,10 @@ pub enum Shell {
     /// Zsh.
     Zsh,
     /// Fish. An inherited empty `PATH` and empty fields in a nonempty `PATH`
-    /// are normalized to `.`. See [`crate::EnvDiff::render`] for exact bindings.
+    /// are normalized to `.`. Rendered edits set global exported variables;
+    /// see the module documentation for how that interacts with
+    /// function-local variables. See [`crate::EnvDiff::render`] for exact
+    /// bindings.
     Fish,
     /// PowerShell 7.5 or later. PATH edits use the receiving OS separator.
     PowerShell,
@@ -42,36 +64,104 @@ impl Shell {
         .into_iter()
         .find_map(|(name, shell)| value.eq_ignore_ascii_case(name).then_some(shell))
     }
+
+    /// Returns the canonical lowercase name of this shell.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sh => "sh",
+            Self::Bash => "bash",
+            Self::Zsh => "zsh",
+            Self::Fish => "fish",
+            Self::PowerShell => "powershell",
+            Self::Nushell => "nushell",
+        }
+    }
 }
 
-/// Renders changes as a script for `shell`.
+impl std::fmt::Display for Shell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The error returned when parsing an unknown shell name with
+/// [`std::str::FromStr`] for [`Shell`].
+///
+/// The rejected input is not stored or echoed, matching this crate's
+/// redaction of caller-provided text in diagnostics.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct ParseShellError;
+
+impl std::fmt::Display for ParseShellError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unknown shell name")
+    }
+}
+
+impl std::error::Error for ParseShellError {}
+
+impl std::str::FromStr for Shell {
+    type Err = ParseShellError;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        Self::parse(value).ok_or(ParseShellError)
+    }
+}
+
+/// Renders changes as a script for `shell` on the host platform family.
 pub(crate) fn render(changes: &[EnvChange], shell: Shell) -> Result<String> {
+    render_for(changes, shell, Platform::host())
+}
+
+/// Renders changes as a script for `shell`, validating PATH entries against
+/// the explicit target `platform` separator for PowerShell and Nushell.
+/// POSIX shells and Fish always use `:`.
+pub(crate) fn render_for(
+    changes: &[EnvChange],
+    shell: Shell,
+    platform: Platform,
+) -> Result<String> {
     let separator = match shell {
         Shell::Sh | Shell::Bash | Shell::Zsh | Shell::Fish => ':',
-        Shell::PowerShell | Shell::Nushell => Platform::host().path_separator(),
+        Shell::PowerShell | Shell::Nushell => platform.path_separator(),
     };
     let mut capacity = changes.len().saturating_sub(1);
-    let mut nu_keys = HashMap::new();
+    let mut nu_keys = HashMap::with_capacity(if shell == Shell::Nushell {
+        changes.len()
+    } else {
+        0
+    });
     for change in changes {
         let key = change.key();
         if shell == Shell::Nushell
-            && nu_keys
-                .insert(Platform::Windows.index_key(key), key)
-                .is_some_and(|original| original != key)
+            && let Some(original) = nu_keys.insert(Platform::Windows.index_key(key), key)
+            && original != key
         {
-            return Err(EnvError::NushellKeyCollision);
+            return Err(EnvError::nushell_collision(
+                original.to_owned(),
+                key.to_owned(),
+            ));
         }
         let key = key.len();
-        capacity += match change {
-            EnvChange::Set { value, .. } => key + quoted_len(value, shell) + 12,
-            EnvChange::Unset { .. } => 2 * key + 77,
+        let extra = match change {
+            EnvChange::Set { value, .. } => key
+                .saturating_add(quoted_len(value, shell))
+                .saturating_add(12),
+            EnvChange::Unset { .. } => key.saturating_mul(2).saturating_add(77),
             EnvChange::PathPrepend { value, .. } | EnvChange::PathAppend { value, .. } => {
                 if value.contains(separator) {
-                    return Err(EnvError::InvalidPathEntry);
+                    return Err(EnvError::invalid_path_entry(
+                        InvalidPathEntryReason::ContainsSeparator,
+                    ));
                 }
-                5 * key + 2 * quoted_len(value, shell) + 175
+                // Nushell PATH rendering mentions the key six times.
+                key.saturating_mul(6)
+                    .saturating_add(quoted_len(value, shell).saturating_mul(2))
+                    .saturating_add(175)
             }
         };
+        capacity = capacity.saturating_add(extra);
     }
     let mut out = String::with_capacity(capacity);
     for (index, change) in changes.iter().enumerate() {
@@ -92,81 +182,127 @@ fn powershell_quote(ch: char) -> bool {
     matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}')
 }
 
-fn quoted_len(value: &str, shell: Shell) -> usize {
-    2 + value.len()
-        + match shell {
-            Shell::Sh | Shell::Bash | Shell::Zsh => {
-                4 * value.bytes().filter(|&b| b == b'\'').count()
+/// Characters Nushell double-quoting must escape beyond `\"` and `\\`:
+/// all C0/C1 controls (`char::is_control`, which includes NEL U+0085), the
+/// Unicode line/paragraph separators, and bidi override/isolate/mark
+/// controls that could visually reorder a rendered script.
+fn nu_needs_unicode_escape(ch: char) -> bool {
+    ch.is_control()
+        || matches!(ch, '\u{2028}' | '\u{2029}')
+        || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{061c}')
+}
+
+fn nu_escaped_len(ch: char) -> usize {
+    // Emitted length when `ch` is rendered inside Nushell double quotes.
+    match ch {
+        '\\' | '"' | '\n' | '\r' | '\t' => 2,
+        c if nu_needs_unicode_escape(c) => {
+            let code = c as u32;
+            let mut digits = 1usize;
+            let mut rest = code >> 4;
+            while rest > 0 {
+                digits = digits.saturating_add(1);
+                rest >>= 4;
             }
-            Shell::Fish => value
-                .bytes()
-                .filter(|&b| matches!(b, b'\\' | b'\''))
-                .count(),
-            Shell::PowerShell => value
-                .chars()
-                .filter(|&ch| powershell_quote(ch))
-                .map(char::len_utf8)
-                .sum(),
-            Shell::Nushell => value
-                .bytes()
-                .map(|b| match b {
-                    b'\\' | b'"' | b'\n' | b'\r' | b'\t' => 1,
-                    0..=15 => 4,
-                    16..=31 | 127 => 5,
-                    _ => 0,
-                })
-                .sum(),
+            // `\u{` + hex digits + `}`
+            3usize.saturating_add(digits).saturating_add(1)
         }
+        c => c.len_utf8(),
+    }
+}
+
+fn quoted_len(value: &str, shell: Shell) -> usize {
+    let extra = match shell {
+        Shell::Sh | Shell::Bash | Shell::Zsh => value
+            .bytes()
+            .filter(|&b| b == b'\'')
+            .count()
+            .saturating_mul(4),
+        Shell::Fish => value
+            .bytes()
+            .filter(|&b| matches!(b, b'\\' | b'\''))
+            .count(),
+        Shell::PowerShell => value
+            .chars()
+            .filter(|&ch| powershell_quote(ch))
+            .fold(0usize, |acc, ch| acc.saturating_add(ch.len_utf8())),
+        Shell::Nushell => value.chars().fold(0usize, |acc, ch| {
+            acc.saturating_add(nu_escaped_len(ch))
+                .saturating_sub(ch.len_utf8())
+        }),
+    };
+    2usize.saturating_add(value.len()).saturating_add(extra)
 }
 
 fn quote(out: &mut String, value: &str, shell: Shell) {
+    // Each arm copies unescaped spans with a single `push_str` rather than
+    // pushing character by character.
     match shell {
         Shell::Sh | Shell::Bash | Shell::Zsh => {
             out.push('\'');
-            for ch in value.chars() {
+            let mut start = 0usize;
+            for (index, ch) in value.char_indices() {
                 if ch == '\'' {
+                    out.push_str(&value[start..index]);
                     out.push_str("'\"'\"'");
-                } else {
-                    out.push(ch);
+                    start = index + ch.len_utf8();
                 }
             }
+            out.push_str(&value[start..]);
             out.push('\'');
         }
         Shell::Fish => {
             out.push('\'');
-            for ch in value.chars() {
+            let mut start = 0usize;
+            for (index, ch) in value.char_indices() {
                 if ch == '\\' || ch == '\'' {
+                    out.push_str(&value[start..index]);
                     out.push('\\');
+                    out.push(ch);
+                    start = index + ch.len_utf8();
                 }
-                out.push(ch);
             }
+            out.push_str(&value[start..]);
             out.push('\'');
         }
         Shell::PowerShell => {
             out.push('\'');
-            for ch in value.chars() {
-                out.push(ch);
+            let mut start = 0usize;
+            for (index, ch) in value.char_indices() {
                 if powershell_quote(ch) {
+                    let end = index + ch.len_utf8();
+                    out.push_str(&value[start..end]);
                     out.push(ch);
+                    start = end;
                 }
             }
+            out.push_str(&value[start..]);
             out.push('\'');
         }
         Shell::Nushell => {
             out.push('"');
-            for ch in value.chars() {
-                match ch {
-                    '\\' => out.push_str("\\\\"),
-                    '"' => out.push_str("\\\""),
-                    '\n' => out.push_str("\\n"),
-                    '\r' => out.push_str("\\r"),
-                    '\t' => out.push_str("\\t"),
-                    c if c.is_ascii_control() => {
-                        let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            let mut start = 0usize;
+            for (index, ch) in value.char_indices() {
+                let escaped: Option<&str> = match ch {
+                    '\\' => Some("\\\\"),
+                    '"' => Some("\\\""),
+                    '\n' => Some("\\n"),
+                    '\r' => Some("\\r"),
+                    '\t' => Some("\\t"),
+                    _ => None,
+                };
+                let unicode = escaped.is_none() && nu_needs_unicode_escape(ch);
+                if escaped.is_some() || unicode {
+                    out.push_str(&value[start..index]);
+                    if let Some(text) = escaped {
+                        out.push_str(text);
+                    } else {
+                        let _ = write!(out, "\\u{{{:x}}}", ch as u32);
                     }
-                    c => out.push(c),
+                    start = index + ch.len_utf8();
                 }
             }
+            out.push_str(&value[start..]);
             out.push('"');
         }
     }

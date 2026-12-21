@@ -1,6 +1,8 @@
 //! Read-only process behavior in child environments with no inherited bindings.
 
-use neotales_env::{EnvError, ExpandOptions, Platform, process};
+use neotales_env::{
+    EnvErrorKind, ExpandOptions, InvalidKeyReason, NonUnicodeTarget, Platform, process,
+};
 use std::process::Command;
 
 #[test]
@@ -17,10 +19,37 @@ fn process_fixture() {
     assert!(process::has_path("second"));
     assert!(!process::has_path(""));
 
+    // try_get_var distinguishes present, missing, invalid, and non-Unicode.
+    assert_eq!(
+        process::try_get_var("NEOTALES_EMPTY").unwrap(),
+        Some(String::new())
+    );
+    assert_eq!(process::try_get_var("NEOTALES_MISSING").unwrap(), None);
+    assert!(matches!(
+        process::try_get_var("invalid=key"),
+        Err(ref e) if matches!(e.kind(), EnvErrorKind::InvalidKey { reason: InvalidKeyReason::ContainsEquals, .. })
+    ));
+    assert!(matches!(
+        process::try_get_var(""),
+        Err(ref e) if matches!(e.kind(), EnvErrorKind::InvalidKey { reason: InvalidKeyReason::Empty, .. })
+    ));
+    assert!(matches!(
+        process::try_get_var("a\0b"),
+        Err(ref e) if matches!(e.kind(), EnvErrorKind::InvalidKey { reason: InvalidKeyReason::ContainsNul, .. })
+    ));
     if mode == "nonunicode" {
         assert!(process::has_var("NEOTALES_RAW"));
         assert_eq!(process::get_var("NEOTALES_RAW"), None);
-        assert_eq!(process::vars().unwrap_err(), EnvError::NonUnicode);
+        assert!(matches!(
+            process::try_get_var("NEOTALES_RAW"),
+            Err(ref e) if matches!(e.kind(), EnvErrorKind::NonUnicode { target: NonUnicodeTarget::Value })
+        ));
+        assert_eq!(
+            process::vars().unwrap_err().kind().clone(),
+            EnvErrorKind::NonUnicode {
+                target: neotales_env::NonUnicodeTarget::Value
+            }
+        );
     } else {
         let strict = process::vars().unwrap();
         assert_eq!(strict.get("NEOTALES_EMPTY"), Some(""));
@@ -94,4 +123,23 @@ fn strict_and_lossy_snapshots_disagree_on_non_unicode() {
         "{}",
         String::from_utf8_lossy(&output.stdout)
     );
+}
+
+#[test]
+fn try_get_var_rejects_invalid_keys_without_reading_the_process() {
+    use neotales_env::InvalidKeyReason;
+    for (key, reason) in [
+        ("", InvalidKeyReason::Empty),
+        ("a=b", InvalidKeyReason::ContainsEquals),
+        ("\u{3d}C:", InvalidKeyReason::ContainsEquals),
+    ] {
+        assert!(matches!(
+            process::try_get_var(key),
+            Err(ref e) if matches!(e.kind(), EnvErrorKind::InvalidKey { reason: r, .. } if *r == reason)
+        ));
+    }
+    assert!(matches!(
+        process::try_get_var("a\0b"),
+        Err(ref e) if matches!(e.kind(), EnvErrorKind::InvalidKey { reason: InvalidKeyReason::ContainsNul, .. })
+    ));
 }
